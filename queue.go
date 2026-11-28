@@ -104,7 +104,7 @@ func (q *Queue[T]) Add(ctx context.Context, payload T, opts ...AddOption) (job *
 		return nil, fmt.Errorf("mkq: WithJobName name must be non-empty")
 	}
 
-	dataJSON, err := json.Marshal(payload)
+	dataJSON, err := marshalJobData(payload)
 	if err != nil {
 		return nil, fmt.Errorf("mkq: marshal payload: %w", err)
 	}
