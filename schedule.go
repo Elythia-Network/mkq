@@ -2,7 +2,6 @@ package mkq
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
@@ -158,7 +157,7 @@ func (q *Queue[T]) UpsertScheduleEvery(
 		return fmt.Errorf("mkq: WithScheduleTimezone / WithScheduleImmediately are pattern-mode only; use UpsertSchedulePattern")
 	}
 
-	dataJSON, err := json.Marshal(payload)
+	dataJSON, err := marshalJobData(payload)
 	if err != nil {
 		return fmt.Errorf("mkq: marshal schedule payload: %w", err)
 	}
@@ -232,7 +231,7 @@ func (q *Queue[T]) UpsertSchedulePattern(
 		return err
 	}
 
-	dataJSON, err := json.Marshal(payload)
+	dataJSON, err := marshalJobData(payload)
 	if err != nil {
 		return fmt.Errorf("mkq: marshal schedule payload: %w", err)
 	}

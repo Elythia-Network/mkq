@@ -93,7 +93,7 @@ func (q *Queue[T]) UpdateJobData(ctx context.Context, jobID string, data T) erro
 	if jobID == "" {
 		return fmt.Errorf("mkq: jobID must be non-empty")
 	}
-	dataJSON, err := json.Marshal(data)
+	dataJSON, err := marshalJobData(data)
 	if err != nil {
 		return fmt.Errorf("mkq: marshal data: %w", err)
 	}

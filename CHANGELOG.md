@@ -6,6 +6,25 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `JobDataMarshaler` and `JobDataUnmarshaler`, for payload types that
+  write and read their own BullMQ `data` field. When the payload type
+  of a Queue implements `MarshalJobData`, `Queue.Add`,
+  `Queue.UpsertScheduleEvery`, `Queue.UpsertSchedulePattern`,
+  `Queue.UpdateJobData` and `Job.UpdateData` store its bytes as they
+  are; when `*T` implements `UnmarshalJobData`, the worker, `Queue.Get`
+  and `Queue.ListJobs` hand it the raw field. A pointer payload type
+  whose element implements them is detected too, and a nil pointer is
+  stored and read back as `null`, as encoding/json does. encoding/json validates
+  and compacts every `json.RawMessage` field and `MarshalJSON` output
+  on each call, so a caller that already holds valid JSON paid for a
+  full scan per job: 61-65µs for a 16KB Japanese payload on write and
+  60µs on read in Elythia's delivery, which enqueues one job per
+  follower inbox (elythia#4274). mkq does not validate the bytes; the
+  implementation must return valid JSON. Types without the methods and
+  the Redis layout are unchanged.
+
 ## [1.5.3] - 2026-11-20
 
 ### Changed

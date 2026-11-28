@@ -2174,7 +2174,7 @@ func newHandlerShim[T any](q *Queue[T], h Handler[T]) any {
 func buildJob[T any](jobID string, jobMap map[string]string) (*Job[T], error) {
 	var data T
 	if raw, ok := jobMap["data"]; ok && raw != "" {
-		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+		if err := unmarshalJobData(raw, &data); err != nil {
 			return nil, fmt.Errorf("unmarshal data: %w", err)
 		}
 	}
