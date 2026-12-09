@@ -6,6 +6,24 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Queue.AddBulk`, which adds many jobs in pipelined round trips (up to
+  1000 jobs per pipeline), as BullMQ's `Queue.addBulk` does, instead of
+  one round trip per `Add`. Each job is written by the same Lua script
+  and arguments `Add` uses. Every entry is validated before anything is
+  sent; after that the pipelines are not a transaction, and entries
+  that were not added are reported per entry in a `*BulkAddError`,
+  where a deduplication hit is `ErrDuplicateJob` as with `Add` (BullMQ
+  returns the existing job without an error and throws on the first
+  failure). `BulkAddError.OnlyDuplicates` tells a batch that only had
+  hits from one that failed. An error reply from Redis means the entry
+  was not added; a transport error or timeout leaves its pipeline in
+  doubt, and go-redis is kept from resending the pipeline on its own,
+  since a resent add script queues the job again; mkq sends a call again
+  only when it was not sent at all (a failed dial or a pool timeout). The
+  `mkq.queue.add_bulk` span covers the call (#151).
+
 ### Changed
 
 - The pinned BullMQ moves from 6.7.8 to 6.7.10 (submodule, interop and
