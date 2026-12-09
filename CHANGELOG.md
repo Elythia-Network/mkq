@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-09
+
 ### Added
 
 - `Queue.AddBulk`, which adds many jobs in pipelined round trips (up to
@@ -958,7 +960,8 @@ fix bugs without breaking existing callers.
   TS pull ahead 1.24× at concurrency=16. Documented as the
   Redis-client-level gap in `bench/README.md`.
 
-[Unreleased]: https://github.com/Elythia-Network/mkq/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/Elythia-Network/mkq/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/Elythia-Network/mkq/releases/tag/v1.7.0
 [1.6.0]: https://github.com/Elythia-Network/mkq/releases/tag/v1.6.0
 [1.5.3]: https://github.com/Elythia-Network/mkq/releases/tag/v1.5.3
 [1.5.2]: https://github.com/Elythia-Network/mkq/releases/tag/v1.5.2
