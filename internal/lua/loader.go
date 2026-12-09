@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
@@ -137,6 +140,180 @@ func (s *Scripter) Run(ctx context.Context, name ScriptName, keys []string, args
 		return nil, fmt.Errorf("reload %s after NOSCRIPT: %w", name, err)
 	}
 	return s.client.EvalSha(ctx, ls.sha, keys, args...).Result()
+}
+
+// Call is one script invocation for RunBatch.
+type Call struct {
+	Name ScriptName
+	Keys []string
+	Args []any
+}
+
+// noRetryCmd is an EVALSHA that go-redis must not send again on its own
+// once it may have reached Redis.
+//
+// **pipeline は読み取りのタイムアウトでも丸ごと送り直される。** go-redis は
+// 単発のコマンドなら書き込みの失敗しか送り直さないが、pipeline は応答の
+// 読み取りが切れても全コマンドを再送する (MaxRetries 回まで)。add の
+// スクリプトは 2 回走ると別の ID でもう 1 件積むので、数千件のバッチが
+// 丸ごと重複しうる。NoRetry のコマンドが 1 つでも入った pipeline は、
+// go-redis が送り直さない。cluster でも、実行されたかもしれないものは
+// 送り直さない (MOVED / ASK のように実行されていないと分かるものは、
+// 今までどおり移り先へ回す)。
+type noRetryCmd struct{ *redis.Cmd }
+
+func (noRetryCmd) NoRetry() bool { return true }
+
+// RunBatch sends calls through one pipeline from newPipe and returns each
+// call's result and error in order. Calls that failed with NOSCRIPT are
+// re-uploaded and sent once more in a second pipeline; a NOSCRIPT reply
+// means Redis did not run that call, so sending it again is safe.
+//
+// go-redis does not resend the pipeline by itself (see noRetryCmd).
+// RunBatch sends a call again only when it was not sent at all, because
+// dialing failed (a *net.OpError for "dial") or the pool had no
+// connection in time (ErrPoolTimeout), up to batchSendRetries times.
+// Other failures before sending, such as a failed AUTH or TLS handshake,
+// are not sent again. Any other transport error, a timeout or a cancelled ctx fails
+// every call it reached, and whether Redis ran those calls is unknown.
+// An error reply from Redis means that call did not run; replies go-redis
+// would retry for a single command (LOADING, READONLY, TRYAGAIN and the
+// like) are not retried here.
+func (s *Scripter) RunBatch(ctx context.Context, newPipe func() redis.Pipeliner, calls []Call) ([]any, []error) {
+	results := make([]any, len(calls))
+	errs := make([]error, len(calls))
+	pending := make([]int, len(calls))
+	for i := range calls {
+		pending[i] = i
+	}
+	reloadFailed := map[int]bool{}
+	for attempt := 0; attempt < 2 && len(pending) > 0; attempt++ {
+		if attempt > 0 {
+			reloaded := map[ScriptName]bool{}
+			for _, i := range pending {
+				name := calls[i].Name
+				if reloaded[name] {
+					continue
+				}
+				reloaded[name] = true
+				s.logger.Debug("mkq: lua script reload after NOSCRIPT",
+					slog.String("script", string(name)),
+				)
+				if _, err := s.load(ctx, name); err != nil {
+					err = fmt.Errorf("reload %s after NOSCRIPT: %w", name, err)
+					for _, j := range pending {
+						if calls[j].Name == name {
+							errs[j] = err
+							reloadFailed[j] = true
+						}
+					}
+				}
+			}
+		}
+		cmds := make([]*redis.Cmd, len(pending))
+		var sent []int
+		toSend := make([]int, 0, len(pending))
+		for k, i := range pending {
+			if reloadFailed[i] {
+				continue
+			}
+			toSend = append(toSend, k)
+		}
+		for try := 0; len(toSend) > 0; try++ {
+			pipe := newPipe()
+			for _, k := range toSend {
+				i := pending[k]
+				ls, err := s.get(calls[i].Name)
+				if err != nil {
+					errs[i] = err
+					cmds[k] = nil
+					continue
+				}
+				cmds[k] = evalShaCmd(ctx, ls.sha, calls[i].Keys, calls[i].Args)
+				_ = pipe.Process(ctx, noRetryCmd{cmds[k]})
+				sent = append(sent, k)
+			}
+			_, _ = pipe.Exec(ctx) // per-command errors are read below
+			// **送れなかったコマンドだけを、自分で送り直す。** noRetryCmd の
+			// せいで、go-redis は接続を取れなかった (dial の失敗、プールの待ちの
+			// 時間切れ) ときも送り直さない。そのコマンドは Redis に届いていない
+			// ので、Add と同じく、間を空けて送り直してよい。**判定はコマンド
+			// ごとに行う。** cluster では、MOVED で回した先の dial だけが失敗し、
+			// 先に送った分はもう実行されていることがある。Exec の戻り値は
+			// 最初のエラーだけなので、それで決めると実行済みの分まで送り直す。
+			var again []int
+			for _, k := range toSend {
+				if cmds[k] != nil && notSent(cmds[k].Err()) {
+					again = append(again, k)
+				}
+			}
+			if len(again) == 0 || try >= batchSendRetries || !sleepCtx(ctx, batchRetryBackoff(try)) {
+				break
+			}
+			toSend = again
+		}
+		slices.Sort(sent)
+		sent = slices.Compact(sent)
+		var retry []int
+		for _, k := range sent {
+			if cmds[k] == nil {
+				continue
+			}
+			i := pending[k]
+			res, err := cmds[k].Result()
+			results[i], errs[i] = res, err
+			if isNoScript(err) {
+				retry = append(retry, i)
+			}
+		}
+		pending = retry
+	}
+	return results, errs
+}
+
+// batchSendRetries is how many times RunBatch sends a pipeline again when
+// it could not be sent at all, matching go-redis's default MaxRetries.
+const batchSendRetries = 3
+
+func batchRetryBackoff(try int) time.Duration {
+	return min(8*time.Millisecond<<try, 512*time.Millisecond)
+}
+
+// notSent reports whether err means the pipeline never reached Redis: no
+// connection could be dialed or taken from the pool.
+func notSent(err error) bool {
+	if errors.Is(err, redis.ErrPoolTimeout) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// evalShaCmd builds the EVALSHA command go-redis's EvalSha would send.
+func evalShaCmd(ctx context.Context, sha string, keys []string, args []any) *redis.Cmd {
+	cmdArgs := make([]any, 0, 3+len(keys)+len(args))
+	cmdArgs = append(cmdArgs, "evalsha", sha, len(keys))
+	for _, k := range keys {
+		cmdArgs = append(cmdArgs, k)
+	}
+	cmdArgs = append(cmdArgs, args...)
+	cmd := redis.NewCmd(ctx, cmdArgs...)
+	if len(keys) > 0 {
+		// cluster が送り先のスロットを決めるのに使う (EvalSha と同じ)。
+		cmd.SetFirstKeyPos(3)
+	}
+	return cmd
 }
 
 func (s *Scripter) get(name ScriptName) (*loadedScript, error) {

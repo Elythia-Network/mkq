@@ -102,6 +102,12 @@ func main() {
         Email{To: "carol@example.com"},
         mkq.WithUnique("welcome:carol", time.Hour),
     )
+
+    // Many jobs in pipelined round trips, 1000 per pipeline (BullMQ addBulk).
+    _, err = queue.AddBulk(ctx, []mkq.BulkJob[Email]{
+        {Payload: Email{To: "dave@example.com"}},
+        {Payload: Email{To: "erin@example.com"}, Opts: []mkq.AddOption{mkq.WithPriority(1)}},
+    })
     _ = err
 }
 ```
@@ -255,6 +261,7 @@ Metrics emitted (initial set):
 Spans:
 
 - `mkq.queue.add` — around `Queue.Add`
+- `mkq.queue.add_bulk` — around `Queue.AddBulk` (`mkq.bulk.size` is the entry count)
 - `mkq.worker.process` — parent of any user spans created inside the
   handler
 
@@ -305,7 +312,7 @@ the asynq → mkq migration walkthrough.
 
 ## Features
 
-- **Job lifecycle**: Add / Process / retry-on-error / WithAttempts /
+- **Job lifecycle**: Add / AddBulk / Process / retry-on-error / WithAttempts /
   WithBackoff (Fixed, Exponential, jitter, custom strategy — with or
   without job context) / panic recovery / ErrUnrecoverable.
   WithRetryDelayOverride covers "usually the configured backoff, but

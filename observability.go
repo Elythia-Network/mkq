@@ -117,6 +117,7 @@ const (
 // owning the canonical spelling avoids drift.
 const (
 	SpanQueueAdd      = "mkq.queue.add"
+	SpanQueueAddBulk  = "mkq.queue.add_bulk"
 	SpanWorkerProcess = "mkq.worker.process"
 )
 
@@ -130,4 +131,5 @@ const (
 	AttrJobAttempts   = "mkq.job.attempts_made"
 	AttrProcessStatus = "mkq.process.status" // "completed" | "failed"
 	AttrError         = "mkq.error"
+	AttrBulkSize      = "mkq.bulk.size" // entries passed to AddBulk
 )
