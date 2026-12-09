@@ -76,8 +76,8 @@ func flushPrefix(t *testing.T, prefix string) {
 	defer rdb.Close()
 	ctx := context.Background()
 	iter := rdb.Scan(ctx, 0, prefix+":*", 1000).Iterator()
-	for iter.Next(ctx) {
-		_ = rdb.Del(ctx, iter.Val()).Err()
+	for key := range iter.Vals(ctx) {
+		_ = rdb.Del(ctx, key).Err()
 	}
 }
 
