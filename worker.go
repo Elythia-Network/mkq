@@ -182,6 +182,12 @@ func Process[T any](q *Queue[T], h Handler[T], opts ...WorkerOption) (*Worker, e
 	if cfg.workerName == "" {
 		cfg.workerName = defaultWorkerName()
 	}
+	if cfg.sharedWaiter == nil && testSharedWaiterFor != nil {
+		cfg.sharedWaiter = testSharedWaiterFor(q.client, q.keys)
+	}
+	if sw := cfg.sharedWaiter; sw != nil && (sw.prefix != q.keys.Base() || sw.rdb != q.client.rdb) {
+		return nil, errors.New("mkq: WithSharedWaiter needs a SharedWaiter made for the same queue on the same Client")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	jobsCtx, jobsCancel := context.WithCancel(context.Background())
@@ -225,7 +231,8 @@ func Process[T any](q *Queue[T], h Handler[T], opts ...WorkerOption) (*Worker, e
 	if effectivePoolSize == 0 {
 		effectivePoolSize = 10 * runtime.GOMAXPROCS(0)
 	}
-	if cfg.concurrency+8 > effectivePoolSize {
+	// 待ち受けを共有するなら、dispatcher は接続をふさがない (#153)。
+	if cfg.sharedWaiter == nil && cfg.concurrency+8 > effectivePoolSize {
 		w.logger.Warn("mkq: redis pool size below recommended (concurrency + 8)",
 			slog.String(AttrQueue, q.name),
 			slog.Int("concurrency", cfg.concurrency),
@@ -243,6 +250,9 @@ func Process[T any](q *Queue[T], h Handler[T], opts ...WorkerOption) (*Worker, e
 	}
 
 	shim := newHandlerShim(q, h)
+	if cfg.sharedWaiter != nil {
+		cfg.sharedWaiter.acquire()
+	}
 	w.restoreDelayMarker()
 	for i := 0; i < cfg.concurrency; i++ {
 		w.run.Add(1)
@@ -336,6 +346,9 @@ func (w *Worker) beginShutdown() {
 		go func() {
 			w.handoffMarker()
 			w.run.Wait()
+			if sw := w.cfg.sharedWaiter; sw != nil {
+				sw.release()
+			}
 			// 全部戻ったら job ctx tree も畳む。Drain が成功した場合は
 			// ここを通らないと cancel node が worker の寿命ぶん残る。
 			w.jobsCancel()
@@ -433,7 +446,8 @@ func nextIdleWait(cur, base time.Duration) time.Duration {
 // Best-effort by design — Stop must not fail because Redis is gone. The
 // timeout path still bounds the wait, it is just slower.
 func (w *Worker) wakeDispatchers() {
-	if w.rdb == nil || w.wakeKey == "" {
+	// 待ち受けを共有するなら、dispatcher は runCtx で抜ける (#153)。
+	if w.rdb == nil || w.wakeKey == "" || w.cfg.sharedWaiter != nil {
 		return
 	}
 	n := w.cfg.concurrency
@@ -594,7 +608,8 @@ func pausedOrMaxed(meta []any, active int64) bool {
 // dispatcher has exited. 起こしきれずに余ったメンバーが残るので、
 // Worker が消えたあとに孤児の key を置き去りにしない。
 func (w *Worker) dropWakeKey() {
-	if w.rdb == nil || w.wakeKey == "" {
+	// 共有するなら wake key に押していないので、消すものも無い。
+	if w.rdb == nil || w.wakeKey == "" || w.cfg.sharedWaiter != nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -706,13 +721,16 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 	//
 	// Warn は続けて失敗するうちの最初の 1 回だけ出す。この環境では失敗が止まらず、
 	// 毎回出すと dispatcher の数だけ 5 秒ごとに出続ける。
-	waitMarker := func(timeout, sleepCap time.Duration) bool {
+	//
+	// precise は、timeout ちょうどに起きる必要があるか (遅延の期限を待つとき)。
+	// 待ち受けを共有するときだけ効く (#153)。
+	waitMarker := func(timeout, sleepCap time.Duration, precise bool) bool {
 		if timeout <= 0 {
 			// BZPOPMIN を撃たないので、成功とも失敗とも数えない。Process が
 			// IdlePollInterval を正にする (#163) ので通常は来ないが、防御として残す。
 			return w.runCtx.Err() == nil
 		}
-		ts, err := w.awaitMarker(timeout)
+		ts, err := w.awaitMarker(timeout, precise)
 		if ts > 0 && (delayOwned == 0 || ts < delayOwned) {
 			setDelayOwned(ts)
 		}
@@ -856,7 +874,7 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 			// delayed job が 1 件あるだけで、全 dispatcher の待ちが待機の間隔
 			// から 30 秒に縮んでいた。
 			delay = min(delay, max(maxIdleWait, w.cfg.idlePollInterval))
-			if !waitMarker(delay, delay) {
+			if !waitMarker(delay, delay, true) {
 				return
 			}
 			continue
@@ -868,13 +886,13 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 			// で待つ。
 			// marker 待ちが失敗したときの眠りは期限で切る。#159 の環境で
 			// markerFailing が立つ前の 1 回目に、期限を眠り過ごさないため。
-			if !waitMarker(max(maxIdleWait, w.cfg.idlePollInterval), max(time.Until(time.UnixMilli(nextDelayedTs)), time.Millisecond)) {
+			if !waitMarker(max(maxIdleWait, w.cfg.idlePollInterval), max(time.Until(time.UnixMilli(nextDelayedTs)), time.Millisecond), false) {
 				return
 			}
 			continue
 		}
 		// Idle queue: wake on marker push or timeout.
-		if !waitMarker(idleWait, 0) {
+		if !waitMarker(idleWait, 0, false) {
 			return
 		}
 		idleWait = nextIdleWait(idleWait, w.cfg.idlePollInterval)
@@ -927,18 +945,45 @@ func (w *Worker) sleep(d time.Duration) bool {
 // When the pop took the delay marker (member "1"), awaitMarker returns
 // its score, the ms timestamp of the next delayed job; otherwise 0.
 //
-// Connection-pool sizing note: each worker slot occupies one Redis
-// connection while blocked here. A WithConcurrency(N) worker plus
+// With WithSharedWaiter the dispatcher does not send BZPOPMIN itself; it
+// waits for the SharedWaiter to hand it a marker (#153).
+//
+// Connection-pool sizing note: without a SharedWaiter, each worker slot
+// occupies one Redis connection while blocked here. A WithConcurrency(N) worker plus
 // the queue's own per-call traffic typically wants pool size >= N+8.
 // go-redis defaults to 10*GOMAXPROCS which is comfortable for
 // concurrencies up to a few dozen; very high concurrency callers
 // should bump UniversalOptions.PoolSize.
-func (w *Worker) awaitMarker(timeout time.Duration) (int64, error) {
+func (w *Worker) awaitMarker(timeout time.Duration, precise bool) (int64, error) {
 	if timeout <= 0 {
 		return 0, nil
 	}
 	if timeout < time.Second {
 		timeout = time.Second
+	}
+	// **待ち受けを共有するなら、自分では BZPOPMIN を撃たない (#153)。** 共有の
+	// 待ち受けが marker を取って起こすのを待つ。Redis の接続をふさがないので、
+	// Stop は wake key を押さなくても runCtx で抜けられる。
+	//
+	// 待っている間は markerWaiters に数える。共有しないときと同じく
+	// 「marker 待ちの中にいる dispatcher」の数で、handoffMarker はこれが 0 に
+	// なってから marker を置く。
+	if sw := w.cfg.sharedWaiter; sw != nil {
+		w.markerMu.Lock()
+		if w.runCtx.Err() != nil {
+			w.markerMu.Unlock()
+			return 0, nil
+		}
+		w.markerWaiters++
+		w.markerMu.Unlock()
+		ts, err := sw.wait(w.runCtx.Done(), timeout, precise)
+		w.markerMu.Lock()
+		w.markerWaiters--
+		if w.markerWaiters == 0 {
+			w.markerIdle.Broadcast()
+		}
+		w.markerMu.Unlock()
+		return ts, err
 	}
 	// **専用 wake key も一緒に待つ。** marker はキュー共有なので、Stop の
 	// 起こしを同じキューの別 worker に横取りされる。wakeKey はこの Worker

@@ -23,6 +23,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
   since a resent add script queues the job again; mkq sends a call again
   only when it was not sent at all (a failed dial or a pool timeout). The
   `mkq.queue.add_bulk` span covers the call (#151).
+- `NewSharedWaiter` and `WithSharedWaiter`, which let the Workers of one
+  queue share one wait on the queue's marker. Without it, every idle
+  dispatcher blocks in its own `BZPOPMIN`, so a caller that runs a queue
+  as N single-slot Workers (to resize it at run time) holds N
+  connections and N waits; shared, it holds one. The waiter keeps one
+  `BZPOPMIN` while a dispatcher is waiting and hands each marker to one
+  of them, as a marker wakes one blocked `BZPOPMIN`; a delay marker
+  still makes the dispatcher it wakes wait for the due time (#150), a
+  failing marker wait is returned to every waiting dispatcher (#159),
+  and a marker handed to a dispatcher that stopped waiting is put back.
+  It starts with the first Worker that uses it and stops with the last.
+  Workers without the option, the Redis layout and the scripts are
+  unchanged (#153).
 
 ### Changed
 

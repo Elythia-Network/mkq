@@ -52,6 +52,14 @@ jobs:
           MKQ_TEST_REDIS_ADDR: 127.0.0.1:6379
         run: go test ./... -race -count=1
 
+      # 同じキューの Worker が待ち受けを共有する経路 (#153) で、marker 待ちの
+      # テスト (#150、#159、#169、#171) を含めた全部をもう一度流す。
+      - name: test with a shared waiter
+        env:
+          MKQ_TEST_REDIS_ADDR: 127.0.0.1:6379
+          MKQ_TEST_SHARED_WAITER: "1"
+        run: go test . -race -count=1
+
   lint:
     runs-on: ubuntu-latest
 

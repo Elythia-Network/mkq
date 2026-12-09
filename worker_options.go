@@ -17,6 +17,7 @@ type workerConfig struct {
 	backoffStrategy    CustomBackoffFunc
 	backoffFunc        BackoffFunc
 	retryDelayOverride RetryDelayFunc
+	sharedWaiter       *SharedWaiter
 }
 
 type workerLimiter struct {
