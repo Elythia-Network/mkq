@@ -1,6 +1,7 @@
 package mkq_test
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"sync"
@@ -254,6 +255,9 @@ type freezableProxy struct {
 	// a command and getting its answer.
 	blocked   chan struct{}
 	blockOnce sync.Once
+	// match, when set, limits the freeze to writes that contain it.
+	// Everything else keeps flowing.
+	match atomic.Pointer[[]byte]
 }
 
 func newFreezableProxy(t *testing.T, upstream string) *freezableProxy {
@@ -290,7 +294,7 @@ func (p *freezableProxy) serve(down net.Conn, upstream string) {
 			if n > 0 {
 				// 凍結中は読み取った分を止める。接続は開いたままなので、
 				// クライアントは応答待ちでブロックする。
-				for p.frozen.Load() {
+				for p.frozen.Load() && (!toUpstream || p.holds(buf[:n])) {
 					if toUpstream {
 						p.blockOnce.Do(func() { close(p.blocked) })
 					}
@@ -312,6 +316,19 @@ func (p *freezableProxy) serve(down net.Conn, upstream string) {
 func (p *freezableProxy) addr() string { return p.ln.Addr().String() }
 func (p *freezableProxy) freeze()      { p.frozen.Store(true) }
 func (p *freezableProxy) thaw()        { p.frozen.Store(false) }
+
+// freezeOn freezes only the client writes that contain needle, so a test
+// can stop one specific command while the rest of the traffic flows.
+func (p *freezableProxy) freezeOn(needle string) {
+	b := []byte(needle)
+	p.match.Store(&b)
+	p.frozen.Store(true)
+}
+
+func (p *freezableProxy) holds(data []byte) bool {
+	m := p.match.Load()
+	return m == nil || bytes.Contains(data, *m)
+}
 
 // blockedOnRequest returns a channel closed once a client request has
 // been held by the freeze.
@@ -411,8 +428,13 @@ func TestWorker_Drain_RunsAJobItAlreadyPrefetched(t *testing.T) {
 
 	worker, err := mkq.Process(queue, func(context.Context, *mkq.Job[testPayload]) (any, error) {
 		if handled.Add(1) == 1 {
-			// 次に走る Redis 往復が moveToFinished。そこで止める。
-			proxy.freeze()
+			// 止めるのは 1 件目の moveToFinished だけにする。このテストで流れる
+			// 往復のうち、ARGV に "returnvalue" が出るのは completed へ移す
+			// moveToFinished だけ。
+			// **全部を凍らせると、先に出た別の往復で blockedOnRequest が鳴る**
+			// (#168)。新しい接続の HELLO などが先に凍ると、moveToFinished が
+			// fetchNextFlag を読む前に Drain が入り、2 件目を取らずに終わる。
+			proxy.freezeOn("returnvalue")
 			close(firstDone)
 		}
 		return nil, nil
@@ -433,6 +455,10 @@ func TestWorker_Drain_RunsAJobItAlreadyPrefetched(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("the moveToFinished request never reached the frozen proxy")
 	}
+	// 止まったのが 1 件目の moveToFinished であることを確かめる。needle が
+	// 2 回の Read にまたがって素通りすると、2 件目まで進んでから止まり、
+	// prefetch の窓を検査しないまま通ってしまう。
+	require.EqualValues(t, 1, handled.Load(), "the freeze must hold the first job's moveToFinished")
 
 	drainErr := make(chan error, 1)
 	go func() {
