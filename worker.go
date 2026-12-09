@@ -617,7 +617,8 @@ func (w *Worker) dropWakeKey() {
 	_ = w.rdb.Del(ctx, w.wakeKey).Err()
 }
 
-// prefetchedJob is what moveToFinished's fetchNext branch returns:
+// prefetchedJob is what the fetchNext branch of moveToFinished or
+// moveToDelayed returns:
 // the next job already locked under the same token the worker just
 // used for the finishing job. The dispatcher consumes it on the next
 // loop iteration in lieu of calling moveToActive — saves one Redis
@@ -626,7 +627,7 @@ func (w *Worker) dropWakeKey() {
 //
 // The token is reused across the prefetch handoff because BullMQ's
 // fetchNextJob lua re-locks the new job with the opts.token we
-// passed to moveToFinished; the worker side keeps that token alive
+// passed to moveToFinished / moveToDelayed; the worker side keeps that token alive
 // via processJob's heartbeat for the new job.
 type prefetchedJob struct {
 	jobMap map[string]string
@@ -638,8 +639,8 @@ type prefetchedJob struct {
 // to dequeue a job and process it; on empty pulls it picks the
 // tightest available wakeup signal:
 //
-//   - prefetched job already in hand (from previous moveToFinished
-//     fetchNext): consume directly, skip moveToActive
+//   - prefetched job already in hand (from the previous moveToFinished
+//     or moveToDelayed fetchNext): consume directly, skip moveToActive
 //   - rate-limited (Lua returned a cooldown ms): precise sleep
 //   - delayed work scheduled (Lua returned the next-due ms): if this
 //     dispatcher took the delay marker, precise sleep until that
@@ -769,7 +770,7 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 	for {
 		if w.runCtx.Err() != nil {
 			// **Drain のときは prefetch 済みを取りこぼさない。** 直前の
-			// moveToFinished が fetchNext=1 で返ってきていると、すでに
+			// moveToFinished / moveToDelayed が fetchNext=1 で返ってきていると、すでに
 			// wait->active へ移して lock まで取ったジョブを手元に抱えて
 			// いる。ここで捨てると active に置き去りになり、stalled
 			// recovery が拾うまで止まる — しかも beginShutdown は自分の
@@ -777,7 +778,7 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 			// Drain の約束にも反する。
 			//
 			// 連鎖はしない: runCtx が cancel 済みなら fetchNextFlag が
-			// "0" を返すので、この 1 件を終えたら prefetched は nil になる。
+			// "" を返すので、この 1 件を終えたら prefetched は nil になる。
 			//
 			// Stop (jobsCtx も cancel 済み) では今までどおり捨てる。handler は
 			// どうせ cancel 済み ctx を受け取るだけで、試行を 1 回無駄に
@@ -788,7 +789,7 @@ func (w *Worker) dispatchLoop(handlerAny any) {
 		}
 		if prefetched != nil {
 			// Consume the prefetched job from the previous moveToFinished
-			// fetchNext. runJob covers both the defa fast-path and the
+			// or moveToDelayed fetchNext. runJob covers both the defa fast-path and the
 			// regular handler path; the returned prefetched fuels the
 			// next iteration if the chain keeps producing.
 			pj := prefetched
@@ -1095,9 +1096,9 @@ func (w *Worker) runStalledCheck() error {
 // handler and finalises the job. Returns (processed, prefetched,
 // expireTimeMs, nextDelayedTs, err):
 //   - processed   — true if a job was dequeued and handed to runJob
-//   - prefetched  — the job moveToFinished's fetchNext returned for
-//     the dispatcher to consume on the next iteration; nil for retry
-//     paths (retryJob / moveToDelayed don't have fetchNext)
+//   - prefetched  — the job moveToFinished's or moveToDelayed's
+//     fetchNext returned for the dispatcher to consume on the next
+//     iteration; nil for an immediate retry (retryJob has no fetchNext)
 //   - expireTimeMs — rate-limit cooldown the dispatcher should sleep
 //     before its next call (0 = no rate-limit window)
 //   - nextDelayedTs — absolute ms timestamp of the soonest-due
@@ -1110,18 +1111,7 @@ func (w *Worker) tryOnce(handlerAny any, onAcquire func()) (bool, *prefetchedJob
 	token := uuid.NewString()
 	now := time.Now().UnixMilli()
 
-	mtaOpts := proto.MoveToActiveOpts{
-		Token:        token,
-		LockDuration: w.cfg.lockDuration.Milliseconds(),
-		Name:         w.cfg.workerName,
-	}
-	if l := w.cfg.limiter; l != nil {
-		mtaOpts.Limiter = &proto.MoveToActiveLimiter{
-			Max:        l.max,
-			DurationMs: l.duration.Milliseconds(),
-		}
-	}
-	optsBytes, err := proto.EncodeMoveToActiveOpts(mtaOpts)
+	optsBytes, err := w.encodeFetchOpts(token)
 	if err != nil {
 		return false, nil, 0, 0, fmt.Errorf("encode moveToActive opts: %w", err)
 	}
@@ -1155,9 +1145,9 @@ func (w *Worker) tryOnce(handlerAny any, onAcquire func()) (bool, *prefetchedJob
 }
 
 // runJob handles one acquired job: defa fast-path or normal handler
-// dispatch. Returns the prefetched job moveToFinished's fetchNext
-// returned (or nil if the path didn't go through moveToFinished, e.g.
-// retry-immediate / retry-delayed).
+// dispatch. Returns the prefetched job the fetchNext of moveToFinished
+// or moveToDelayed returned (nil for an immediate retry, which goes
+// through retryJob, or when there was no next job).
 //
 // `defa` (default failed reason) is set by moveStalledJobsToWait
 // when a job has been reclaimed more than maxStalledCount times.
@@ -1201,9 +1191,9 @@ func (w *Worker) runJob(handlerAny any, token, jobID string, jobMap map[string]s
 // heartbeat, and writes the terminal state via the appropriate
 // BullMQ Lua script (moveToFinished / retryJob / moveToDelayed).
 //
-// Returns the prefetched job from moveToFinished's fetchNext branch
-// (nil if the outcome went through retryJob / moveToDelayed which
-// don't support fetchNext). Caller (dispatchLoop) consumes the
+// Returns the prefetched job from the fetchNext branch of
+// moveToFinished or moveToDelayed (nil if the outcome went through
+// retryJob, which has no fetchNext). Caller (dispatchLoop) consumes the
 // prefetched job on its next iteration without a moveToActive RTT.
 //
 // The per-job ctx is derived from jobsCtx, which Stop cancels and Drain
@@ -1566,11 +1556,10 @@ const (
 	finaliseStatusError
 )
 
-// Returns the prefetched job from moveToFinished's fetchNext branch
-// when the path goes through finishCompleted / finishFailed. Retry
-// paths (retryJob / moveToDelayed) never produce a prefetched job
-// because their Lua scripts don't support fetchNext — those return
-// (nil, err).
+// Returns the prefetched job from the fetchNext branch when the path
+// goes through finishCompleted / finishFailed / retryDelayed /
+// moveToDelayedKeepingAttempts. An immediate retry (retryJob) never
+// produces one: BullMQ's retryJob script has no fetchNext.
 func (w *Worker) finalise(jobID, token string, jobMap map[string]string, out handlerOutcome) (*prefetchedJob, finaliseStatus, error) {
 	jobOpts := parseJobOpts(jobMap["opts"])
 
@@ -1588,18 +1577,21 @@ func (w *Worker) finalise(jobID, token string, jobMap map[string]string, out han
 	// 管理画面が失敗した job に見せる。
 	var delayed *DelayedError
 	if errors.As(out.err, &delayed) {
-		if err := w.moveToDelayedKeepingAttempts(jobID, token, delayed.Delay); err != nil {
+		pf, err := w.moveToDelayedKeepingAttempts(jobID, token, delayed.Delay)
+		if err != nil {
 			return nil, finaliseStatusError, err
 		}
-		return nil, finaliseStatusDelayed, nil
+		return pf, finaliseStatusDelayed, nil
 	}
 
-	// Re-read atm from Redis instead of trusting the moveToActive
-	// snapshot. BullMQ's current stalled-recovery doesn't bump atm
-	// (only stc), so the snapshot would be correct today, but a
-	// fresh HGET removes the dependency on that invariant and keeps
-	// the retry decision robust if BullMQ semantics shift later.
-	atm := w.fetchAtm(jobID, jobMap)
+	// **atm は取り出したときの値を使い、Redis から読み直さない** (#149)。
+	// BullMQ の Job.moveToFailed も手元の attemptsMade で判断する。この値が
+	// 古くなるのは、取り出した後に別の誰かがこのジョブを動かしたときだけで、
+	// そのときは自分のロック (token) が消えているか置き換わっているので、
+	// この後の moveToFinished / moveToDelayed / retryJob は removeLock で
+	// -2 / -6 を返して何も書かない。古い atm で決めた判断が Redis に残る
+	// ことは無い。
+	atm := parseInt(jobMap["atm"])
 
 	// 失敗のたびに stacktrace を積み、その試行の開始時刻を残す。
 	hist := buildFailureHistory(jobMap, out.errReason)
@@ -1632,10 +1624,11 @@ func (w *Worker) finalise(jobID, token string, jobMap map[string]string, out han
 		return pf, finaliseStatusFailed, nil
 	}
 	if delay > 0 {
-		if err := w.retryDelayed(jobID, token, delay, out.errReason, hist); err != nil {
+		pf, err := w.retryDelayed(jobID, token, delay, out.errReason, hist)
+		if err != nil {
 			return nil, finaliseStatusError, err
 		}
-		return nil, finaliseStatusRetrying, nil
+		return pf, finaliseStatusRetrying, nil
 	}
 	if err := w.retryImmediate(jobID, token, jobOpts.lifo, out.errReason, hist); err != nil {
 		return nil, finaliseStatusError, err
@@ -1736,17 +1729,22 @@ func (w *Worker) runMoveToFinished(jobID, token string, attempts int, keep *rete
 	if err != nil {
 		return nil, fmt.Errorf("moveToFinished(%s): %w", target, err)
 	}
-	// Polymorphic response: int64 = no fetched job (success / error code);
-	// []any = fetchNext returned the next job's data (or a no-job branch).
+	return parseFetchNextResult(res, token, "moveToFinished("+target+")")
+}
+
+// parseFetchNextResult reads the polymorphic reply of a script called
+// with fetchNext (moveToFinished, moveToDelayed): an int64 is the plain
+// result (negative = error code), an array is fetchNextJob's reply.
+func parseFetchNextResult(res any, token, label string) (*prefetchedJob, error) {
 	if code, ok := res.(int64); ok {
 		if code < 0 {
-			return nil, fmt.Errorf("moveToFinished(%s) returned error code %d", target, code)
+			return nil, fmt.Errorf("%s returned error code %d", label, code)
 		}
 		return nil, nil
 	}
 	jobMap, prefetchedID, gotJob, _, _, perr := parseMoveToActiveResult(res)
 	if perr != nil {
-		return nil, fmt.Errorf("moveToFinished(%s) parse fetchNext: %w", target, perr)
+		return nil, fmt.Errorf("%s parse fetchNext: %w", label, perr)
 	}
 	if !gotJob {
 		// fetchNextJob returned a no-job branch (rate-limited / paused /
@@ -1758,7 +1756,25 @@ func (w *Worker) runMoveToFinished(jobID, token string, attempts int, keep *rete
 	return &prefetchedJob{jobMap: jobMap, jobID: prefetchedID, token: token}, nil
 }
 
-// fetchNextFlag returns the BullMQ ARGV[6] sentinel for moveToFinished:
+// encodeFetchOpts builds the opts map moveToActive reads, which is also
+// what fetchNextJob reads when moveToDelayed is called with fetchNext.
+func (w *Worker) encodeFetchOpts(token string) ([]byte, error) {
+	o := proto.MoveToActiveOpts{
+		Token:        token,
+		LockDuration: w.cfg.lockDuration.Milliseconds(),
+		Name:         w.cfg.workerName,
+	}
+	if l := w.cfg.limiter; l != nil {
+		o.Limiter = &proto.MoveToActiveLimiter{
+			Max:        l.max,
+			DurationMs: l.duration.Milliseconds(),
+		}
+	}
+	return proto.EncodeMoveToActiveOpts(o)
+}
+
+// fetchNextFlag returns the BullMQ fetchNext sentinel (moveToFinished's
+// ARGV[6], moveToDelayed's ARGV[8]):
 // "1" enables the fetchNext optimisation, "" disables it. We must
 // disable when runCtx is cancelled, otherwise the lua's fetchNextJob
 // path would lock a fresh job that the worker is about to abandon
@@ -1844,39 +1860,66 @@ func (w *Worker) retryImmediate(jobID, token string, lifo bool, reason string, h
 
 // moveToDelayedKeepingAttempts moves an active job back to delayed for
 // delay without bumping atm, for handlers that returned a DelayedError.
-func (w *Worker) moveToDelayedKeepingAttempts(jobID, token string, delay time.Duration) error {
+// Like retryDelayed it asks for the next job and returns it, if any.
+func (w *Worker) moveToDelayedKeepingAttempts(jobID, token string, delay time.Duration) (*prefetchedJob, error) {
 	// retryDelayed と揃えて 1 ms を床にする。0 以下でも Lua は過去の時刻で
 	// delayed に入れてすぐ promote するので挙動は変わらないが、「delayed を
 	// 通る」ことを値の上でも保証しておく。
 	delayMs := max(delay.Milliseconds(), 1)
-	keys := w.keys.moveToDelayedKeys(jobID)
+	return w.runMoveToDelayed(jobID, token, delayMs, "1", "") // skip attempt: the job did not fail, so atm stays
+}
+
+// runMoveToDelayed calls moveToDelayed-11.lua with fetchNext, as BullMQ's
+// Job.moveToFailed does for a delayed retry (#149). Without it, the
+// dispatcher spends another round trip on moveToActive for the next job.
+// The fetched job is locked with the same token, as with moveToFinished.
+func (w *Worker) runMoveToDelayed(jobID, token string, delayMs int64, skipAttempt string, jobFields any) (*prefetchedJob, error) {
+	fetchNext := w.fetchNextFlag()
+	var opts any = ""
+	if fetchNext == "1" {
+		b, err := w.encodeFetchOpts(token)
+		if err != nil {
+			return nil, fmt.Errorf("encode moveToDelayed opts: %w", err)
+		}
+		opts = b
+	}
+	now := time.Now().UnixMilli()
 	res, err := w.scripts.Run(
 		context.Background(),
 		lua.MoveToDelayed,
-		keys,
+		w.keys.moveToDelayedKeys(jobID),
 		w.keys.prefix,
-		time.Now().UnixMilli(),
+		now,
 		jobID,
 		token,
 		delayMs,
-		"1", // skip attempt = true: the job did not fail, so atm stays
-		"",  // no job fields to update
-		"",  // fetchNext=false
-		"",  // opts
+		skipAttempt,
+		jobFields,
+		fetchNext,
+		opts,
 	)
 	if err != nil {
-		return fmt.Errorf("moveToDelayed: %w", err)
+		return nil, fmt.Errorf("moveToDelayed: %w", err)
 	}
-	if code, ok := res.(int64); ok && code < 0 {
-		return fmt.Errorf("moveToDelayed returned error code %d", code)
+	pf, err := parseFetchNextResult(res, token, "moveToDelayed")
+	if pf != nil {
+		// **次のジョブが取れたときは、遅延の marker を自分で置く。**
+		// moveToDelayed-11.lua は fetchNext でジョブが取れると、
+		// addDelayMarkerIfNeeded を通らずに返る。BullMQ の worker は
+		// moveToFinished などが返す次の期限を blockUntil に使うので困らないが、
+		// mkq は期限を marker で伝える (#150)。置かないと、今 delayed へ
+		// 入れたジョブの期限を誰も待たず、アイドルの待ち (既定 30 秒) が
+		// 切れるまで再試行が走らない。往復は 1 回増えるが、取れなかった
+		// ときは Lua が置くので増えない。
+		w.handOffDelay(now + delayMs)
 	}
-	return nil
+	return pf, err
 }
 
 // retryDelayed re-enqueues with a delay via moveToDelayed-11.lua,
-// honouring exponential / fixed backoff computed Go-side.
-func (w *Worker) retryDelayed(jobID, token string, delay time.Duration, reason string, hist failureHistory) error {
-	now := time.Now().UnixMilli()
+// honouring exponential / fixed backoff computed Go-side, and returns the
+// next job if fetchNext found one.
+func (w *Worker) retryDelayed(jobID, token string, delay time.Duration, reason string, hist failureHistory) (*prefetchedJob, error) {
 	// 防御: computeBackoffDelay は >0 のはずだが、誤って 0 を渡すと
 	// Lua が delayedTimestamp = timestamp + 0 で即時 promote 候補に
 	// なる。1 ms 床値で「delayed」状態を確実にする。
@@ -1885,31 +1928,9 @@ func (w *Worker) retryDelayed(jobID, token string, delay time.Duration, reason s
 	jobFields, err := proto.EncodeJobFields("failedReason", reason,
 		"stacktrace", hist.stacktrace, attemptHistoryField, hist.attemptsAt)
 	if err != nil {
-		return fmt.Errorf("encode retry job fields: %w", err)
+		return nil, fmt.Errorf("encode retry job fields: %w", err)
 	}
-
-	keys := w.keys.moveToDelayedKeys(jobID)
-	res, err := w.scripts.Run(
-		context.Background(),
-		lua.MoveToDelayed,
-		keys,
-		w.keys.prefix,
-		now,
-		jobID,
-		token,
-		delayMs,
-		"0", // skip attempt = false: bump atm on this retry
-		jobFields,
-		"", // fetchNext=false
-		"", // opts: BullMQ accepts empty for the basic retry case
-	)
-	if err != nil {
-		return fmt.Errorf("moveToDelayed: %w", err)
-	}
-	if code, ok := res.(int64); ok && code < 0 {
-		return fmt.Errorf("moveToDelayed returned error code %d", code)
-	}
-	return nil
+	return w.runMoveToDelayed(jobID, token, delayMs, "0", jobFields) // skip attempt = false: bump atm on this retry
 }
 
 // computeRetryDelay resolves the per-attempt retry delay for a job,
@@ -2159,22 +2180,6 @@ func (w *Worker) shouldRetry(o jobOpts, attemptsMade int, err error) bool {
 		return false
 	}
 	return attemptsMade+1 < o.attempts
-}
-
-// fetchAtm reads the most recent attempts-made counter from Redis,
-// falling back to the moveToActive snapshot if the HGET fails. This
-// closes the small race window where another worker / stalled
-// recovery could have advanced atm between dequeue and finalise.
-func (w *Worker) fetchAtm(jobID string, jobMap map[string]string) int {
-	// Use a short-lived ctx independent of runCtx so that worker
-	// shutdown doesn't cause us to under-count and bypass retries.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	v, err := w.rdb.HGet(ctx, w.keys.job(jobID), "atm").Result()
-	if err != nil {
-		return parseInt(jobMap["atm"])
-	}
-	return parseInt(v)
 }
 
 func parseInt(s string) int {
