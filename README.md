@@ -320,7 +320,9 @@ the asynq → mkq migration walkthrough.
 - **Worker options**: WithConcurrency, WithLockDuration,
   WithStalledInterval, WithMaxStalledCount, WithIdlePollInterval,
   WithRateLimit, WithWorkerName, WithBackoffStrategy /
-  WithBackoffStrategyFunc, WithRetryDelayOverride, WithJobMetrics.
+  WithBackoffStrategyFunc, WithRetryDelayOverride, WithJobMetrics,
+  WithSharedWaiter (the Workers of one queue share one wait on its
+  marker, so N single-slot Workers hold one connection, not N).
 - **Recurring schedules**: every-mode and cron-pattern mode, with
   WithScheduleLimit / StartDate / EndDate / Timezone / Immediately, and
   per-iteration retention via WithScheduleKeepCompleted /
