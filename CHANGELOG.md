@@ -12,6 +12,19 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `UPSTREAM.md`). No vendored Lua script changed between the two
   releases; the only upstream source change is in the PostgreSQL
   backend, which mkq does not use.
+- A job that fails and is retried with a backoff delay, or that returns
+  a `DelayedError`, now asks `moveToDelayed` for the next job in the
+  same call (fetchNext), as BullMQ's `moveToFailed` does for a delayed
+  retry (BullMQ handles a `DelayedError` with a separate
+  `moveToActive`). When a job is handed out that way the script skips
+  the delay marker, so the worker adds it itself with one `ZADD`. The
+  worker also no longer reads `atm` back with `HGET` before deciding on
+  a retry; it uses the value read when the job was taken, as BullMQ
+  does. With a job waiting, a failure that goes to delayed takes two
+  round trips before the next job runs instead of three, a
+  `DelayedError` still takes two (the `ZADD` replaces the
+  `moveToActive`), and a final failure and an immediate retry each lose
+  the `HGET` (#149).
 
 ## [1.6.0] - 2026-11-29
 
