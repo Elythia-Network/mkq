@@ -6,7 +6,7 @@ Lua scripts in this directory are vendored verbatim from BullMQ.
 - Source path: `src/commands/`
 - Pinned commit: see `.gitmodules` and the checked-out SHA of
   `third_party/bullmq` (recorded redundantly here:
-  `d105b2908a323d3d30200a6e6245f412a0f14270`, 6.7.8 の `chore(release)`、2026-11-18)
+  `9cd3aaacbd9672412e0c90aefbbdb49fd76fee98`, 6.7.10 の `chore(release)`、2026-11-25)
 - License: MIT (see `THIRD_PARTY_NOTICES.md` at the repo root)
 
 ## Why the pin is a commit, not a tag

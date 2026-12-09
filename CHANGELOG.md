@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- The pinned BullMQ moves from 6.7.8 to 6.7.10 (submodule, interop and
+  `UPSTREAM.md`). No vendored Lua script changed between the two
+  releases; the only upstream source change is in the PostgreSQL
+  backend, which mkq does not use.
+
 ## [1.6.0] - 2026-11-29
 
 ### Added
