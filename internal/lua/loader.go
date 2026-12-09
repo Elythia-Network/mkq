@@ -302,8 +302,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 
 // evalShaCmd builds the EVALSHA command go-redis's EvalSha would send.
 func evalShaCmd(ctx context.Context, sha string, keys []string, args []any) *redis.Cmd {
-	cmdArgs := make([]any, 0, 3+len(keys)+len(args))
-	cmdArgs = append(cmdArgs, "evalsha", sha, len(keys))
+	cmdArgs := []any{"evalsha", sha, len(keys)}
 	for _, k := range keys {
 		cmdArgs = append(cmdArgs, k)
 	}
