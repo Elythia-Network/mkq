@@ -82,9 +82,9 @@ func internalTestClient(t *testing.T, prefix string) *Client {
 		bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		iter := raw.Scan(bg, 0, prefix+":*", 100).Iterator()
-		for iter.Next(bg) {
-			if err := raw.Del(bg, iter.Val()).Err(); err != nil {
-				t.Errorf("cleanup del %s: %v", iter.Val(), err)
+		for key := range iter.Vals(bg) {
+			if err := raw.Del(bg, key).Err(); err != nil {
+				t.Errorf("cleanup del %s: %v", key, err)
 			}
 		}
 		if err := iter.Err(); err != nil {
