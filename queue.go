@@ -466,6 +466,11 @@ func (q *Queue[T]) prepareAdd(payload T, opts []AddOption) (*preparedAdd, error)
 	if cfg.jobNameSet && cfg.jobName == "" {
 		return nil, fmt.Errorf("mkq: WithJobName name must be non-empty")
 	}
+	if cfg.jobID != "" {
+		if err := validateJobID(cfg.jobID); err != nil {
+			return nil, err
+		}
+	}
 
 	dataJSON, err := marshalJobData(payload)
 	if err != nil {

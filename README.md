@@ -116,7 +116,7 @@ func main() {
     // gone already (a deduplication key with a TTL can outlive it).
     _, status, err := queue.AddWithStatus(ctx,
         Email{To: "frank@example.com"},
-        mkq.WithJobID("welcome:frank"),
+        mkq.WithJobID("welcome-frank"),
     )
     _ = status
     _ = err
@@ -357,7 +357,8 @@ the asynq → mkq migration walkthrough.
   extension that changes nothing on the wire.
 - **Job options**: WithDelay, WithPriority, WithLifo,
   WithKeepCompleted/Failed (count + age), WithDeduplication / WithUnique,
-  WithJobName, WithJobID.
+  WithJobName, WithJobID (refuses the ids BullMQ refuses, and those that
+  name one of the queue's own keys; see its doc).
 - **Shutdown**: `Worker.Stop` (cancel in-flight, then await) and
   `Worker.Drain` (take no new work, let in-flight finish), both bounded
   by the caller's context.

@@ -15,6 +15,12 @@ import (
 // removes this restriction.
 var ErrPriorityWithDelay = errors.New("mkq: WithPriority cannot be combined with WithDelay")
 
+// ErrInvalidJobID is returned by Queue.Add, Queue.AddWithStatus,
+// Queue.AddBulk and Queue.AddBulkWithStatus when the id given to
+// WithJobID cannot be a job id. Nothing is sent to Redis. See
+// WithJobID for the rules.
+var ErrInvalidJobID = errors.New("mkq: invalid job id")
+
 // ErrUnrecoverable, when wrapped into a handler's returned error,
 // instructs the worker to skip the retry path even if WithAttempts
 // would otherwise allow another attempt. The job transitions straight

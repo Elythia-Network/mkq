@@ -105,6 +105,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `net/http/internal/http2` (GO-2026-7052), which govulncheck reported as
   reachable on 1.27.4 (#202).
 
+- `WithJobID` refuses an id that cannot be a job id, and the add fails
+  with the new `ErrInvalidJobID` before anything is sent to Redis. This
+  applies to `Add`, `AddWithStatus`, `AddBulk` and `AddBulkWithStatus`
+  (for the bulk calls, an invalid id in any entry fails the whole call,
+  as the other option errors do). Refused are the ids BullMQ's
+  `Queue.add` refuses: an integer as BullMQ tells one
+  (`${parseInt(id, 10)}` === id, such as `"42"`), an id that starts with
+  `"0:"`, and an id with `:` that does not split into exactly three
+  segments. Also refused, though BullMQ accepts them, are the names of
+  the queue's own keys (such as `meta`, `wait` and `id`) and the ids that
+  start with `de:`, `dn:`, `metrics:`, `repeat:` or `mkq:`, whose job
+  HASH would be the same Redis key as one of the queue's own keys (a
+  deduplication key, a job held back by deduplication, the metrics, a
+  scheduler, mkq's own keys), or whose id a scheduler may give a job it
+  adds. These ids were accepted
+  before (#198).
+
 ### Fixed
 
 - `mkq_jobs_added_total` counts only the jobs an add created
