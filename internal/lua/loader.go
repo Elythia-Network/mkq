@@ -59,6 +59,14 @@ const (
 	Pause                 ScriptName = "pause-7"
 )
 
+// mkq's own scripts, kept under scripts/mkq/ so script/sync-lua.sh (which
+// mirrors only the vendored top-level and includes/ files) leaves them
+// alone. They add operations BullMQ has no script for; they never stand
+// in for a BullMQ script.
+const (
+	GetJobStatus ScriptName = "mkq/getJobStatus-9"
+)
+
 // Scripter executes vendored Lua scripts via EVALSHA, with transparent
 // re-loading on NOSCRIPT.
 //
@@ -106,6 +114,7 @@ func NewScripter(ctx context.Context, client redis.Scripter, logger Logger) (*Sc
 		UpdateProgress, UpdateData, AddLog,
 		GetCounts, GetRanges, GetMetrics,
 		RemoveJob, Drain, Promote, ReprocessJob, Pause,
+		GetJobStatus,
 	} {
 		if _, err := s.load(ctx, name); err != nil {
 			return nil, fmt.Errorf("preload %s: %w", name, err)

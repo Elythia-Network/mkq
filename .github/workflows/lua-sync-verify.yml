@@ -36,6 +36,17 @@ jobs:
           fi
           echo "OK: vendored lua matches submodule pin"
 
+      # Go のテストが getJobStatus-9 と突き合わせる BullMQ の getStateV2-8.lua の
+      # 複製。CI の test job は submodule を取ってこないので、ここで比べる。
+      - name: verify test copy of getStateV2-8.lua matches submodule
+        run: |
+          if ! diff -u third_party/bullmq/src/commands/getStateV2-8.lua internal/lua/testdata/bullmq/getStateV2-8.lua; then
+            echo "::error::internal/lua/testdata/bullmq/getStateV2-8.lua diverged from third_party/bullmq pin"
+            echo "Copy the file from third_party/bullmq/src/commands/ after moving the pin."
+            exit 1
+          fi
+          echo "OK: test copy of getStateV2-8.lua matches submodule pin"
+
       - name: verify interop bullmq pin matches submodule
         run: |
           submodule_version=$(jq -r '.version' third_party/bullmq/package.json)

@@ -185,6 +185,12 @@ counts, _   := queue.Counts(ctx) // {Wait, Active, Completed, Failed, Delayed, .
 listed, _   := queue.ListJobs(ctx, mkq.JobBucketWait, 0, 99, true) // ascending=true
 job, st, _  := queue.Get(ctx, listed[0].Job.ID)
 _ = st // post-finalisation snapshot (returnvalue, processedOn, etc.)
+
+// Which list or set a job is in now (BullMQ's Job.getState values, plus
+// "missing" / "dangling" for no HASH and "unknown" for a HASH in no list
+// or set).
+status, _   := queue.GetJobStatus(ctx, job.ID)            // mkq.JobStatusWaiting, ...
+statuses, _ := queue.GetJobStatuses(ctx, []string{"1", "2"}) // same order as the IDs
 ```
 
 Mutations:
@@ -337,7 +343,8 @@ the asynq → mkq migration walkthrough.
 - **QueueEvents**: subscribe to BullMQ's `events` stream
   (added / active / completed / failed / progress / stalled / drained).
 - **Inspector** (read): `Queue.Counts`, `Queue.ListJobs`,
-  `Queue.Get`, `Client.Queues`, `Client.DiscoverQueues` (SCAN-based, sees
+  `Queue.Get`, `Queue.GetJobStatus`, `Queue.GetJobStatuses`,
+  `Client.Queues`, `Client.DiscoverQueues` (SCAN-based, sees
   queues mkq never Define'd — including ones created by BullMQ workers
   in other languages).
 - **Inspector** (admin): `Queue.RemoveJob`, `Queue.DrainPending`,

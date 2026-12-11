@@ -1,7 +1,8 @@
 // Package lua loads and resolves BullMQ-style Lua scripts.
 //
 // The vendored scripts under scripts/ are taken verbatim from BullMQ
-// (see scripts/UPSTREAM.md). They use a custom directive of the form
+// (see scripts/UPSTREAM.md), except those under scripts/mkq/, which are
+// mkq's own and are loaded the same way. They use a custom directive of the form
 //
 //	--- @include "path"
 //
