@@ -11,9 +11,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The add span carries the status, and jobs_added_total counts as it did
-// before the status APIs: an existing id is counted, a deduplication hit
-// is not (#192 changes the former).
+// The add span carries the status, and jobs_added_total counts only the
+// created jobs: not an existing id, not a deduplication hit (#192).
 func TestObservability_AddStatus(t *testing.T) {
 	prefix := uniquePrefix(t)
 	c, _, metrics, tracer := newClientWithObservers(t, prefix)
@@ -32,7 +31,7 @@ func TestObservability_AddStatus(t *testing.T) {
 		require.Equal(t, want, status)
 	}
 
-	assert.EqualValues(t, 3, metrics.counter(mkq.MetricJobsAddedTotal,
+	assert.EqualValues(t, 2, metrics.counter(mkq.MetricJobsAddedTotal,
 		slog.String(mkq.AttrQueue, "addstatus"),
 		slog.String(mkq.AttrJobName, "addstatus"),
 	))

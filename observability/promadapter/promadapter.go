@@ -73,7 +73,7 @@ func New(reg prometheus.Registerer, opts ...Option) *Metrics {
 	}
 	m := &Metrics{
 		jobsAdded: prometheus.NewCounterVec(
-			prometheus.CounterOpts{Name: mkq.MetricJobsAddedTotal, Help: "Total jobs enqueued via mkq.Queue.Add."},
+			prometheus.CounterOpts{Name: mkq.MetricJobsAddedTotal, Help: "Total jobs created by mkq.Queue.Add and its variants (not existing ids or deduplication hits)."},
 			[]string{"queue", "name"},
 		),
 		jobsProcessed: prometheus.NewCounterVec(

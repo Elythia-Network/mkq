@@ -43,6 +43,9 @@ type Logger interface {
 //	mkq_handler_duration_seconds    histogram queue, name
 //	mkq_dispatch_wait_seconds       histogram queue
 //	mkq_jobs_in_flight              gauge     queue (delta-based)
+//
+// mkq_jobs_added_total counts only the jobs an add created (see
+// MetricJobsAddedTotal).
 type Metrics interface {
 	CounterAdd(name string, delta float64, attrs ...slog.Attr)
 	HistogramObserve(name string, value float64, attrs ...slog.Attr)
@@ -105,6 +108,21 @@ func (noopSpan) End()                  {}
 // the right collector set without copy-pasting strings out of mkq's
 // docs. promadapter / oteladapter both rely on these.
 const (
+	// MetricJobsAddedTotal counts the jobs Queue.Add, AddBulk,
+	// AddWithStatus and AddBulkWithStatus created: one per add whose
+	// status is AddStatusCreated. An add that hits an existing WithJobID
+	// id or a deduplication key adds nothing and is not counted, nor is
+	// one that failed or whose outcome is unknown. When go-redis resends
+	// Add's script after the reply was lost (AddWithStatus explains
+	// when), the add is counted by what the resent run did: with a
+	// WithJobID id or a deduplication key, the resent run usually sees
+	// the job the first run created and reports it as existing or
+	// deduplicated, so that job is not counted (if the job was already
+	// processed and removed in between, the resent run adds a second job
+	// and counts it). Without either, the resent run adds a
+	// second job, and only that one is counted. Jobs a job scheduler
+	// (Queue.UpsertScheduleEvery / UpsertSchedulePattern) creates are
+	// not counted.
 	MetricJobsAddedTotal         = "mkq_jobs_added_total"
 	MetricJobsProcessedTotal     = "mkq_jobs_processed_total"
 	MetricHandlerDurationSeconds = "mkq_handler_duration_seconds"

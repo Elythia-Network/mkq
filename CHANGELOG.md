@@ -55,6 +55,21 @@ project adheres to [Semantic Versioning](https://semver.org/).
   the call's own job as a hit (`ErrDuplicateJob`, not counted in
   `mkq_jobs_added_total`); `AddWithStatus` does not resend (#189).
 
+### Fixed
+
+- `mkq_jobs_added_total` counts only the jobs an add created
+  (`AddStatusCreated`), on `Add`, `AddBulk`, `AddWithStatus` and
+  `AddBulkWithStatus`. An add with a `WithJobID` id that already exists
+  added nothing but was counted. An add whose `WithJobID` names the id
+  that a stale deduplication key (no TTL, its job gone) holds now counts
+  the job it adds, although `Add` still returns `ErrDuplicateJob` for
+  it. When go-redis resends a `WithJobID` `Add` after a lost reply, the
+  resent run usually finds the job the first run added, so that job is
+  not counted (`AddWithStatus` does not resend). A dashboard that compares
+  this counter with processed jobs sees lower values where existing ids
+  are added often. The errors `Add` and `AddBulk` return are unchanged
+  (#192).
+
 ## [1.7.0] - 2026-12-09
 
 ### Added
