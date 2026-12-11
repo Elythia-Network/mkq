@@ -283,6 +283,14 @@ Metrics emitted (initial set):
 | `mkq_dispatch_wait_seconds` | histogram | queue |
 | `mkq_jobs_in_flight` | gauge | queue |
 
+`mkq_jobs_added_total` counts only the jobs `Add`, `AddBulk`,
+`AddWithStatus` and `AddBulkWithStatus` created (`AddStatusCreated`):
+an existing `WithJobID` id or a deduplication hit adds nothing and is
+not counted, and jobs a job scheduler creates are not counted either.
+An add whose `WithJobID` names the id that a stale deduplication key
+(no TTL, its job gone) holds is counted although `Add` returns
+`ErrDuplicateJob` for it (see `ErrDuplicateJob`).
+
 Spans:
 
 - `mkq.queue.add` — around `Queue.Add` / `Queue.AddWithStatus`

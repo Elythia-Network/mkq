@@ -139,7 +139,8 @@ var ErrJobNotInExpectedState = errors.New("mkq: job is not in the expected sourc
 // ErrDuplicateJob is returned by Queue.Add (alongside a Job[T]
 // handle) when WithDeduplication / WithUnique suppresses the new
 // enqueue because a prior job with the same dedup id is still
-// within its TTL window. Callers can errors.Is-check this sentinel
+// within its TTL window (two cases below where a job was added
+// anyway). Callers can errors.Is-check this sentinel
 // to distinguish "I just enqueued" from "the prior job is still
 // pending."
 //
@@ -152,12 +153,20 @@ var ErrJobNotInExpectedState = errors.New("mkq: job is not in the expected sourc
 //
 // Detection is atomic: mkq reads the dedup key inside the same Lua
 // call that adds the job. ErrDuplicateJob means the dedup key held
-// the returned job id before the call. One exception remains: Add
+// the returned job id before the call. Two cases differ. First, Add
 // lets go-redis resend the script after the reply was lost, and if
 // the first run added the job and wrote the dedup key, the resent run
-// sees that key and reports this call's own job as a hit
-// (ErrDuplicateJob, and mkq_jobs_added_total is not counted).
+// usually sees that key (unless the job was already processed and
+// removed in between) and reports this call's own job as a hit
+// (ErrDuplicateJob). mkq_jobs_added_total, which counts only the runs
+// that report a new job, then misses the job the first run added.
 // AddWithStatus does not resend.
+//
+// Second, when WithJobID names the id held by a
+// deduplication key without a TTL whose job is gone, BullMQ drops the
+// stale key and adds the job again. Add reports that as ErrDuplicateJob,
+// as before AddWithStatus existed, but the job was added and is counted
+// in mkq_jobs_added_total (AddWithStatus reports AddStatusCreated).
 var ErrDuplicateJob = errors.New("mkq: job suppressed by deduplication; existing job returned")
 
 // ErrAddOutcomeUnknown is matched by the error of Queue.AddWithStatus

@@ -89,7 +89,8 @@ func (o addOutcome[T]) statusErr() error {
 }
 
 // finishAdd turns one status script reply, or the error in its place,
-// into an addOutcome and counts the job.
+// into an addOutcome, and counts the job in MetricJobsAddedTotal when
+// the status is AddStatusCreated.
 func (q *Queue[T]) finishAdd(pa *preparedAdd, payload T, res any, callErr error) addOutcome[T] {
 	if callErr != nil {
 		return addOutcome[T]{
@@ -108,10 +109,11 @@ func (q *Queue[T]) finishAdd(pa *preparedAdd, payload T, res any, callErr error)
 		Timestamp: time.UnixMilli(pa.timestampMs),
 		queue:     q,
 	}
-	// jobs_added_total の数え方は状態を返す前と同じにする: 重複除去のキーが
-	// 返った ID を指していたら数えない。既存の ID (existing) を数えないように
-	// するのは #192 で扱う。
-	if !matched {
+	// jobs_added_total は、この呼び出しが実際に積んだ Job (created) だけを
+	// 数える (#192)。dedupMatched では決めない: 既存の ID (existing) は
+	// dedupMatched が 0 でも何も積んでおらず、TTL の無い古い重複除去のキーを
+	// 同じ ID で作り直したときは dedupMatched が 1 でも積んでいる。
+	if status == AddStatusCreated {
 		q.client.metrics.CounterAdd(MetricJobsAddedTotal, 1,
 			slog.String(AttrQueue, q.name),
 			slog.String(AttrJobName, pa.jobName),
