@@ -33,6 +33,30 @@ type addConfig struct {
 // WithJobID forces the job id instead of letting Redis INCR allocate
 // one. BullMQ uses this to deduplicate enqueue at the application
 // layer ("if a job with this id already exists, do nothing").
+//
+// The add fails with ErrInvalidJobID, without sending anything to
+// Redis, when the id
+//   - is an integer as BullMQ tells one (`${parseInt(id, 10)}` === id,
+//     e.g. "42" or "-1", but not "042"), since an id allocated to a job
+//     without WithJobID may take it;
+//   - starts with "0:";
+//   - contains ":" but does not split into exactly three segments;
+//   - names one of the queue's own keys, such as "meta", "wait" or "id",
+//     or starts with "de:", "dn:", "metrics:", "repeat:" or "mkq:", under
+//     which the queue keeps its deduplication keys, the jobs held back
+//     by deduplication, the metrics, the schedulers (and the ids of the
+//     jobs a scheduler adds) and mkq's own keys.
+//
+// The first three rules are BullMQ's: Queue.add in BullMQ refuses the
+// same ids (its addBulk does not check "0:"). BullMQ does not check the
+// last; it keeps the three-segment form for the jobs of its legacy
+// repeatable jobs, "repeat:<key>:<ms>", which it builds itself. An empty
+// id lets Redis allocate one, as if WithJobID were not given.
+//
+// Only this queue's keys are checked. If another queue in the same
+// prefix is named after this one plus ":" and more (queues "tenant" and
+// "tenant:a:deliver"), its keys sit under this queue's, and a
+// three-segment id such as "a:deliver:wait" names one of them.
 func WithJobID(id string) AddOption {
 	return func(c *addConfig) { c.jobID = id }
 }

@@ -6,7 +6,10 @@
 // Lua scripts and foreign workers see identical layout.
 package keys
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
 
 // DefaultPrefix is BullMQ's default keyPrefix when none is configured.
 const DefaultPrefix = "bull"
@@ -113,4 +116,51 @@ func (b Builder) JobLock(jobID string) string { return b.Job(jobID) + ":lock" }
 // JobUint is a convenience for callers that have a numeric job id.
 func (b Builder) JobUint(jobID uint64) string {
 	return b.Base() + strconv.FormatUint(jobID, 10)
+}
+
+// queueKeyNames are the names of the queue's own keys that sit beside
+// the job HASHes under Base(). A job id equal to one of them would
+// name the same Redis key as the queue's own key. "de" is in BullMQ's
+// key list though nothing writes it.
+var queueKeyNames = map[string]struct{}{
+	"wait": {}, "active": {}, "delayed": {}, "prioritized": {},
+	"completed": {}, "failed": {}, "paused": {}, "stalled": {},
+	"waiting-children": {}, "stalled-check": {}, "meta": {}, "id": {},
+	"marker": {}, "pc": {}, "events": {}, "limiter": {}, "repeat": {},
+	"de": {},
+}
+
+// queueKeyFamilies are the first segments of the queue's own keys that
+// take a further name after a ":". A job id of the form
+// "<family>:<a>:<b>" names one of them:
+//   - "de": the deduplication key of the id "a:b" (Dedup);
+//   - "dn": the job the vendored scripts keep for that deduplication id
+//     to add again once the active job finishes;
+//   - "metrics": the data LIST of a metrics key (Metrics);
+//   - "repeat": the scheduler "a:b" (Schedule), and the ids a scheduler
+//     gives the jobs it adds ("repeat:<scheduleID>:<ms>");
+//   - "mkq": mkq's own keys, such as a worker's wake key
+//     ("mkq:wake:<uuid>").
+var queueKeyFamilies = []string{"de", "dn", "metrics", "repeat", "mkq"}
+
+// CollidesWithQueueKey reports whether a job HASH with id jobID, at
+// Job(jobID), would be the same Redis key as one of the queue's own
+// keys: those built by the other Builder methods, those the vendored
+// Lua scripts build from the prefix, and mkq's own.
+//
+// Only this queue's keys are checked. A queue whose name is this
+// queue's name followed by ":" and more (queues "tenant" and
+// "tenant:a:deliver") keeps its keys under this queue's Base(), so a
+// three-segment id such as "a:deliver:wait" still names one of the
+// other queue's keys.
+func CollidesWithQueueKey(jobID string) bool {
+	if _, ok := queueKeyNames[jobID]; ok {
+		return true
+	}
+	for _, f := range queueKeyFamilies {
+		if strings.HasPrefix(jobID, f+":") {
+			return true
+		}
+	}
+	return false
 }

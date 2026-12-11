@@ -81,8 +81,8 @@ func TestDiscoverQueues_HandlesColonsInQueueNames(t *testing.T) {
 	assert.Contains(t, found, "tenant:a:deliver")
 }
 
-// A job id is an arbitrary string, so one can produce a key that ends
-// in ":meta" and masquerade as a queue. Job hashes carry a data field
+// A three-segment job id, which WithJobID accepts as BullMQ does, can
+// produce a key that ends in ":meta" and masquerade as a queue. Job hashes carry a data field
 // and queue metadata does not, which is what tells them apart.
 func TestDiscoverQueues_IgnoresJobsThatLookLikeQueues(t *testing.T) {
 	t.Parallel()
@@ -93,18 +93,18 @@ func TestDiscoverQueues_IgnoresJobsThatLookLikeQueues(t *testing.T) {
 	defer cancel()
 
 	q := mkq.Define[testPayload](c, "deliver")
-	_, err := q.Add(ctx, testPayload{}, mkq.WithJobID("evil:meta"))
+	_, err := q.Add(ctx, testPayload{}, mkq.WithJobID("x:evil:meta"))
 	require.NoError(t, err)
 
 	rdb := rawClient(t)
-	exists, err := rdb.Exists(ctx, prefix+":deliver:evil:meta").Result()
+	exists, err := rdb.Exists(ctx, prefix+":deliver:x:evil:meta").Result()
 	require.NoError(t, err)
 	require.EqualValues(t, 1, exists, "the job hash that shadows a meta key must exist for this test to mean anything")
 
 	found, err := c.DiscoverQueues(ctx)
 	require.NoError(t, err)
 	assert.Contains(t, found, "deliver")
-	assert.NotContains(t, found, "deliver:evil", "a job hash must not be reported as a queue")
+	assert.NotContains(t, found, "deliver:x:evil", "a job hash must not be reported as a queue")
 }
 
 func TestDiscoverQueues_EmptyKeyspace(t *testing.T) {

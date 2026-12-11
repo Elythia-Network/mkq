@@ -16,8 +16,9 @@ import (
 // UpdateData, Log) write through to Redis directly via the BullMQ
 // vendored Lua scripts; they do not update the local Job struct.
 type Job[T any] struct {
-	// ID is the BullMQ job id. Numeric for auto-allocated jobs;
-	// arbitrary string when WithJobID is used.
+	// ID is the BullMQ job id. Numeric for auto-allocated jobs; the
+	// string given to WithJobID otherwise (see WithJobID for the ids
+	// it refuses).
 	ID string
 	// Name is the BullMQ job name. Defaults to the queue name; can
 	// be overridden per Add via WithJobName, which is the recommended
