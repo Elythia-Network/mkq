@@ -6,6 +6,42 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `Queue.AddWithStatus` and `Queue.AddBulkWithStatus`, which report
+  what an add did with each job as an `AddStatus`: `AddStatusCreated`,
+  `AddStatusExisting` (a `WithJobID` id that already exists, where
+  BullMQ adds nothing and `Add` returns the id without an error, as for
+  a new job), `AddStatusDeduplicated`, `AddStatusFailed` (the job was
+  not added: the request was never sent, Redis refused to run the
+  script with a reply known to come before a script runs, such as
+  `NOSCRIPT`, `NOPERM` or `LOADING`, or the script returned a BullMQ
+  error code) and `AddStatusUnknown` (the job may have been added: the
+  reply was lost after the request may have reached Redis, the script
+  failed with an error after it started to run, which Redis does not
+  undo, or any other error reply came back, including `READONLY` from a
+  replica and errors from a proxy; the error matches the new
+  `ErrAddOutcomeUnknown`). For
+  existing and deduplicated jobs, `Job.Data` is the caller's payload,
+  not the stored one. `AddWithStatus` does not let go-redis resend the
+  script once it may have reached Redis. `AddBulkWithStatus` returns a
+  `BulkAddResult` per entry (#189).
+- The `mkq.queue.add` span carries `mkq.add.status` (#189).
+
+### Changed
+
+- `Add`, `AddBulk` and the status APIs tell what BullMQ's add script did
+  in the same Lua call: an mkq script wraps the vendored script
+  unchanged and reads the job key and the deduplication key before it
+  runs. Redis receives the same writes as before. The `GET` of the
+  deduplication key that `Add` and `AddBulk` sent before the script is
+  gone, so detecting a deduplication hit (`ErrDuplicateJob`) is no
+  longer racy against other producers. One case remains: when go-redis
+  resends `Add`'s script after the reply was lost, and the first run
+  added the job and wrote the deduplication key, the resent run reports
+  the call's own job as a hit (`ErrDuplicateJob`, not counted in
+  `mkq_jobs_added_total`); `AddWithStatus` does not resend (#189).
+
 ## [1.7.0] - 2026-12-09
 
 ### Added

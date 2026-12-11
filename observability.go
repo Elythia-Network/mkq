@@ -131,5 +131,6 @@ const (
 	AttrJobAttempts   = "mkq.job.attempts_made"
 	AttrProcessStatus = "mkq.process.status" // "completed" | "failed"
 	AttrError         = "mkq.error"
-	AttrBulkSize      = "mkq.bulk.size" // entries passed to AddBulk
+	AttrBulkSize      = "mkq.bulk.size"  // entries passed to AddBulk
+	AttrAddStatus     = "mkq.add.status" // AddStatus of Queue.Add / AddWithStatus
 )
