@@ -40,6 +40,23 @@ project adheres to [Semantic Versioning](https://semver.org/).
   script once it may have reached Redis. `AddBulkWithStatus` returns a
   `BulkAddResult` per entry (#189).
 - The `mkq.queue.add` span carries `mkq.add.status` (#189).
+- `Queue.GetJobStatus` and `Queue.GetJobStatuses`, which report which
+  list or set of the queue a job ID is in now, as a `JobStatus` (#190).
+  With the job HASH present, the values match BullMQ's `Job.getState`
+  (`waiting`, `active`, `delayed`, `prioritized`, `completed`, `failed`,
+  `waiting-children`; a job in the legacy `paused` list is `waiting`),
+  plus `unknown` for a HASH in no list or set (what BullMQ calls an
+  orphaned job), which `Queue.Get` cannot tell apart from a waiting
+  job. Without the HASH the status is `dangling` when the ID is still
+  in one of the sets or the active list, and `missing` otherwise (the
+  wait and paused lists are not searched then, as that costs O(N) per
+  lookup). Each ID is looked up by one run
+  of a new mkq Lua script (`mkq/getJobStatus-9`, BullMQ's `getStateV2-8`
+  lookup order after a `TYPE` check of the HASH); `GetJobStatuses` sends
+  up to 20 IDs per pipeline, returns the statuses in the order of the
+  IDs, and does not let go-redis resend a pipeline that may have run. The
+  result is what Redis held at that moment, and `GetJobStatuses` is not
+  one snapshot of the whole queue.
 
 ### Changed
 

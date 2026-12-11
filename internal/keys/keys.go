@@ -45,6 +45,11 @@ func (b Builder) Failed() string      { return b.Base() + "failed" }
 func (b Builder) Paused() string      { return b.Base() + "paused" }
 func (b Builder) Stalled() string     { return b.Base() + "stalled" }
 
+// WaitingChildren is the ZSET of parent jobs waiting for their children
+// (BullMQ flows). mkq never writes it, but BullMQ producers in other
+// languages can, so status lookups read it.
+func (b Builder) WaitingChildren() string { return b.Base() + "waiting-children" }
+
 // StalledCheck is BullMQ's per-queue TTL guard preventing concurrent
 // workers from all running the stalled scan simultaneously.
 func (b Builder) StalledCheck() string { return b.Base() + "stalled-check" }

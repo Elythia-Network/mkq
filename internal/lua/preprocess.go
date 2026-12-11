@@ -1,7 +1,8 @@
 // Package lua loads and resolves BullMQ-style Lua scripts.
 //
 // The vendored scripts under scripts/ are taken verbatim from BullMQ
-// (see scripts/UPSTREAM.md). They use a custom directive of the form
+// (see scripts/UPSTREAM.md), except those under scripts/mkq/, which are
+// mkq's own and are loaded the same way. They use a custom directive of the form
 //
 //	--- @include "path"
 //
@@ -9,10 +10,10 @@
 // mkq performs the same resolution at runtime in pure Go so we can vendor
 // the scripts without a build step.
 //
-// The exception is scripts/mkq/: mkq's own templates, not from BullMQ,
-// which wrap a vendored script without changing it (see
-// wrappedScripts). script/sync-lua.sh syncs only scripts/*.lua and
-// scripts/includes/*.lua, so it neither overwrites nor rejects them.
+// scripts/mkq/ also holds mkq's own templates, which wrap a vendored
+// script without changing it (see wrappedScripts). script/sync-lua.sh
+// syncs only scripts/*.lua and scripts/includes/*.lua, so it neither
+// overwrites nor rejects anything under scripts/mkq/.
 package lua
 
 import (
