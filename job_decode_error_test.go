@@ -278,8 +278,9 @@ func TestJobDecodeError_ListJobsRedisErrorFailsCall(t *testing.T) {
 	assert.NotErrorIs(t, err, mkq.ErrJobDecode)
 }
 
-// The worker treats a decode failure as an ordinary failed attempt (#194
-// may change that); the error it hands to the retry hooks carries the mark.
+// Without WithUnrecoverableDecodeErrors the worker treats a decode failure
+// as an ordinary failed attempt; the error it hands to the retry hooks
+// carries the mark.
 func TestJobDecodeError_Worker(t *testing.T) {
 	t.Parallel()
 	prefix := uniquePrefix(t)
@@ -322,7 +323,7 @@ func TestJobDecodeError_Worker(t *testing.T) {
 		return seenErr != nil
 	})
 
-	// 失敗は普通の失敗として再試行に回る (#194 までは挙動を変えない)。
+	// オプションなしでは、普通の失敗として再試行に回る (#194 でも既定は変えない)。
 	// failedReason は delayed へ移すときに書かれるので、それを待ってから読む。
 	rdb := rawClient(t)
 	jobKey := prefix + ":deliver:" + job.ID

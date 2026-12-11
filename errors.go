@@ -63,13 +63,20 @@ var ErrJobDecode = errors.New("mkq: job data decode failed")
 // implementation.
 //
 // When a worker fails to decode the job it fetched, the handler does not
-// run and the attempt fails with this error (wrapped). It is not returned
-// to the caller: it reaches BackoffContext.Err when the attempt is
-// retried, and the tracer's span only when the job fails for good (no
-// attempt left, or no retry delay); the job's failedReason in Redis
-// keeps only its text. An error a handler returns may also wrap a
-// JobDecodeError for another job (one it read with Queue.Get, say);
-// compare JobID with the job being processed to tell them apart.
+// run and the attempt fails with this error (wrapped). By default that is
+// an ordinary failed attempt, retried under WithAttempts; a Worker given
+// WithUnrecoverableDecodeErrors fails the job at once instead. Either way,
+// an unmarshaler error that wraps a DelayedError puts the job back in
+// delayed, and one that wraps ErrUnrecoverable fails the job at once even
+// without the option (see JobDataUnmarshaler). The error
+// is not returned to the caller: it reaches BackoffContext.Err when the
+// attempt is retried, and the tracer's span only when the job fails for
+// good (no attempt left, no retry delay, or WithUnrecoverableDecodeErrors);
+// the job's failedReason in Redis keeps only its text. An error a handler
+// returns may also wrap a JobDecodeError for another job (one it read
+// with Queue.Get, say); compare JobID with the job being processed to
+// tell them apart. WithUnrecoverableDecodeErrors does not look at the
+// handler's error, so such an error is retried as usual.
 //
 // It matches ErrJobDecode via errors.Is, and unwraps to the decoder's
 // own error, so errors.Is / errors.As still reach a
@@ -166,7 +173,9 @@ var ErrAddOutcomeUnknown = errors.New("mkq: add outcome unknown")
 // DelayedError, when returned (or wrapped) by a handler, moves the job
 // back to the delayed set for Delay without consuming an attempt. The
 // job keeps its ID and history, and is dispatched again once the delay
-// elapses, with the same number of attempts left as before.
+// elapses, with the same number of attempts left as before. The same
+// holds when a JobDataUnmarshaler returns (or wraps) one while the worker
+// rebuilds the job; the handler then does not run.
 //
 // Use it when the job itself is fine but now is the wrong time to run
 // it — the downstream it talks to is known to be down, or asked to be

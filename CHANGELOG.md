@@ -60,6 +60,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
   one snapshot of the whole queue.
 - `ListedJob.Err`, set on a job of `Queue.ListJobs` whose `data` could
   not be decoded (#193).
+- `WithUnrecoverableDecodeErrors`, a Worker option that fails a job at
+  once, as `ErrUnrecoverable` does, when its `data` field cannot be
+  decoded, instead of retrying it under `WithAttempts`. The backoff hooks
+  are not consulted and the `failedReason` text is unchanged. Only the
+  decode failure of the job being processed counts: an error the handler
+  returns is retried as usual even when it matches `ErrJobDecode`.
+  Without the option (the default) a decode failure is still an ordinary
+  failed attempt, so a payload only a newer worker understands can be
+  retried after a rolling upgrade. A `DelayedError` from a
+  `JobDataUnmarshaler` still delays the job, and a panic while decoding
+  is retried as before (#194).
 
 ### Changed
 

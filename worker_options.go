@@ -18,6 +18,8 @@ type workerConfig struct {
 	backoffFunc        BackoffFunc
 	retryDelayOverride RetryDelayFunc
 	sharedWaiter       *SharedWaiter
+
+	unrecoverableDecodeErrors bool
 }
 
 type workerLimiter struct {
@@ -246,4 +248,37 @@ func WithJobMetrics(maxDataPoints int) WorkerOption {
 // another language sharing the queue keeps using its own backoff.
 func WithRetryDelayOverride(fn RetryDelayFunc) WorkerOption {
 	return func(c *workerConfig) { c.retryDelayOverride = fn }
+}
+
+// WithUnrecoverableDecodeErrors makes the worker fail a job straight away
+// when its `data` field cannot be decoded into the payload type, as if
+// the handler had returned ErrUnrecoverable: the remaining attempts are
+// not used, and the backoff hooks (WithBackoffStrategy,
+// WithBackoffStrategyFunc, WithRetryDelayOverride) are not consulted.
+// The handler does not run, and the job's failedReason is the same text
+// as without the option ("mkq: rebuild job <id>: unmarshal data: ...").
+//
+// Without it (the default) a decode failure counts as an ordinary failed
+// attempt and is retried under WithAttempts. That suits a rolling
+// upgrade, where an older worker may meet a payload shape only the newer
+// version understands and a later attempt, picked up by an upgraded
+// worker, succeeds.
+//
+// The option covers only the job being processed failing to decode
+// before the handler runs. An error the handler returns is handled as
+// usual even when it matches ErrJobDecode (say, the handler read another
+// job with Queue.Get and returned that error). A DelayedError that a
+// JobDataUnmarshaler returns still puts the job back in delayed, as it
+// does when wrapped together with ErrUnrecoverable. A panic while
+// decoding (in a JobDataUnmarshaler or in a json.Unmarshaler such as a
+// type's UnmarshalJSON) is handled like a panic in the handler (an
+// ordinary failed attempt, with a "panic: ..." failedReason) and is
+// outside this option.
+//
+// With the option, a JobDataUnmarshaler that can fail transiently (say,
+// fetching the body from other storage) must wrap such a failure in a
+// DelayedError (mkq.Delay) to have the job tried again; any other error,
+// its own sentinel included, fails the job at once.
+func WithUnrecoverableDecodeErrors() WorkerOption {
+	return func(c *workerConfig) { c.unrecoverableDecodeErrors = true }
 }
