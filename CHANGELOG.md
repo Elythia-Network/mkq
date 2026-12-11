@@ -100,6 +100,11 @@ project adheres to [Semantic Versioning](https://semver.org/).
   (Redis errors, a cancelled context). `Queue.Get` and the worker react
   to a decode failure as before (#193).
 
+- Go 1.27.5. The `go` directive moves to `1.27.5` to pick up the standard
+  library security fixes in `encoding/json` (GO-2026-7038) and
+  `net/http/internal/http2` (GO-2026-7052), which govulncheck reported as
+  reachable on 1.27.4 (#202).
+
 ### Fixed
 
 - `mkq_jobs_added_total` counts only the jobs an add created
