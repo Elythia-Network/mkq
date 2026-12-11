@@ -502,7 +502,8 @@ func buildRetentionLimit(count *int, age *time.Duration) *proto.RetentionLimit {
 // Get returns a snapshot of the BullMQ HASH for jobID. Useful for
 // admin / inspector flows; the worker dispatch path does not call
 // this. Returns ErrJobNotFound when no HASH exists at the expected
-// key.
+// key, and an error matching ErrJobDecode (a *JobDecodeError) when
+// the `data` field cannot be decoded into T.
 //
 // The Job[T] return value carries the user-facing identity (ID /
 // Name / Data) and the dequeue counters (AttemptsMade etc.). The
