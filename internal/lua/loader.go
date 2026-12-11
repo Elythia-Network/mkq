@@ -59,6 +59,23 @@ const (
 	Pause                 ScriptName = "pause-7"
 )
 
+// mkq's own scripts, kept under scripts/mkq/ so script/sync-lua.sh (which
+// mirrors only the vendored top-level and includes/ files) leaves them
+// alone. They add operations BullMQ has no script for; they never stand
+// in for a BullMQ script.
+const (
+	GetJobStatus ScriptName = "mkq/getJobStatus-9"
+)
+
+// mkq's own scripts that wrap a vendored add script and report what it
+// did (see scripts/mkq/addWithStatus.lua). They take the KEYS and ARGV
+// of the script they wrap and reply {kind, result, dedupMatched}.
+const (
+	AddStandardJobWithStatus    ScriptName = "mkq/addStandardJobWithStatus-9"
+	AddDelayedJobWithStatus     ScriptName = "mkq/addDelayedJobWithStatus-6"
+	AddPrioritizedJobWithStatus ScriptName = "mkq/addPrioritizedJobWithStatus-9"
+)
+
 // Scripter executes vendored Lua scripts via EVALSHA, with transparent
 // re-loading on NOSCRIPT.
 //
@@ -99,6 +116,12 @@ func NewScripter(ctx context.Context, client redis.Scripter, logger Logger) (*Sc
 		scripts: make(map[ScriptName]*loadedScript),
 	}
 	for _, name := range []ScriptName{
+		// 包まれる元の 3 つ (add*Job) も読み込んでおく。mkq の Add と AddBulk
+		// はもう包んだ側 (*WithStatus) しか送らない。それでも残すのは、Run は
+		// 読み込み済みのスクリプトしか呼べず、包んだスクリプトが元と同じ
+		// ものを書くことを確かめるテスト (TestQueue_AddWithStatusWritesWhatBullMQWrites)
+		// が、元のスクリプトを同じ Scripter で直接呼んで比べる基準にしている
+		// ため。SCRIPT LOAD が 3 回増えるだけで、送る経路には影響しない。
 		AddStandardJob, AddDelayedJob, AddPrioritizedJob,
 		MoveToActive, MoveToFinished, ExtendLock, ReleaseLock,
 		RetryJob, MoveToDelayed, MoveStalledJobsToWait,
@@ -106,6 +129,8 @@ func NewScripter(ctx context.Context, client redis.Scripter, logger Logger) (*Sc
 		UpdateProgress, UpdateData, AddLog,
 		GetCounts, GetRanges, GetMetrics,
 		RemoveJob, Drain, Promote, ReprocessJob, Pause,
+		GetJobStatus,
+		AddStandardJobWithStatus, AddDelayedJobWithStatus, AddPrioritizedJobWithStatus,
 	} {
 		if _, err := s.load(ctx, name); err != nil {
 			return nil, fmt.Errorf("preload %s: %w", name, err)
@@ -120,7 +145,7 @@ func NewScripter(ctx context.Context, client redis.Scripter, logger Logger) (*Sc
 func (s *Scripter) Run(ctx context.Context, name ScriptName, keys []string, args ...any) (any, error) {
 	ls, err := s.get(name)
 	if err != nil {
-		return nil, err
+		return nil, notRun(err)
 	}
 	res, err := s.client.EvalSha(ctx, ls.sha, keys, args...).Result()
 	if err == nil {
@@ -137,7 +162,7 @@ func (s *Scripter) Run(ctx context.Context, name ScriptName, keys []string, args
 	)
 	ls, err = s.load(ctx, name)
 	if err != nil {
-		return nil, fmt.Errorf("reload %s after NOSCRIPT: %w", name, err)
+		return nil, notRun(fmt.Errorf("reload %s after NOSCRIPT: %w", name, err))
 	}
 	return s.client.EvalSha(ctx, ls.sha, keys, args...).Result()
 }
@@ -176,9 +201,12 @@ func (noRetryCmd) NoRetry() bool { return true }
 // Other failures before sending, such as a failed AUTH or TLS handshake,
 // are not sent again. Any other transport error, a timeout or a cancelled ctx fails
 // every call it reached, and whether Redis ran those calls is unknown.
-// An error reply from Redis means that call did not run; replies go-redis
-// would retry for a single command (LOADING, READONLY, TRYAGAIN and the
-// like) are not retried here.
+// An error reply is that call's error. Most come before Redis runs the
+// call (NOSCRIPT, NOPERM, LOADING and the like), but one raised inside
+// the running script, or one from a proxy in between, can come after
+// it ran, so an error reply alone does not mean the call did not run.
+// Replies go-redis would retry for a single command (LOADING,
+// TRYAGAIN and the like) are not retried here.
 func (s *Scripter) RunBatch(ctx context.Context, newPipe func() redis.Pipeliner, calls []Call) ([]any, []error) {
 	results := make([]any, len(calls))
 	errs := make([]error, len(calls))
@@ -200,7 +228,7 @@ func (s *Scripter) RunBatch(ctx context.Context, newPipe func() redis.Pipeliner,
 					slog.String("script", string(name)),
 				)
 				if _, err := s.load(ctx, name); err != nil {
-					err = fmt.Errorf("reload %s after NOSCRIPT: %w", name, err)
+					err = notRun(fmt.Errorf("reload %s after NOSCRIPT: %w", name, err))
 					for _, j := range pending {
 						if calls[j].Name == name {
 							errs[j] = err
@@ -225,7 +253,7 @@ func (s *Scripter) RunBatch(ctx context.Context, newPipe func() redis.Pipeliner,
 				i := pending[k]
 				ls, err := s.get(calls[i].Name)
 				if err != nil {
-					errs[i] = err
+					errs[i] = notRun(err)
 					cmds[k] = nil
 					continue
 				}
@@ -269,6 +297,32 @@ func (s *Scripter) RunBatch(ctx context.Context, newPipe func() redis.Pipeliner,
 		pending = retry
 	}
 	return results, errs
+}
+
+// notRunError marks an error after which Redis certainly did not run
+// the call: the script was not loaded, or loading it again failed.
+type notRunError struct{ err error }
+
+func (e *notRunError) Error() string { return e.err.Error() }
+func (e *notRunError) Unwrap() error { return e.err }
+
+func notRun(err error) error { return &notRunError{err: err} }
+
+// MarkNotRun wraps err so that NotRun reports true for it. Callers use it
+// for a call they decided not to send.
+func MarkNotRun(err error) error { return notRun(err) }
+
+// NotRun reports whether an error from RunBatch means Redis did not run
+// that call: the script could not be loaded, the client was closed, or
+// the call was never sent (see RunBatch). Error replies are not
+// included: whether one came before or after the call ran depends on
+// the reply (see RunBatch), and the caller decides.
+//
+// For an error from Run it is not exact: go-redis may have sent the
+// command once before the failure it reports.
+func NotRun(err error) bool {
+	var nr *notRunError
+	return errors.As(err, &nr) || errors.Is(err, redis.ErrClosed) || notSent(err)
 }
 
 // batchSendRetries is how many times RunBatch sends a pipeline again when

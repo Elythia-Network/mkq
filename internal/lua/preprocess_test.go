@@ -122,3 +122,55 @@ func TestPreprocess_RejectsTraversal(t *testing.T) {
 		t.Fatal("expected traversal error, got nil")
 	}
 }
+
+// The status scripts are the mkq template with the vendored add script in
+// place of the body directive, and nothing else changes in the body.
+func TestPreprocess_WrappedAddScripts(t *testing.T) {
+	t.Parallel()
+
+	for name, w := range wrappedScripts {
+		t.Run(string(name), func(t *testing.T) {
+			t.Parallel()
+			out, err := Preprocess(string(name))
+			if err != nil {
+				t.Fatalf("preprocess %s: %v", name, err)
+			}
+			body, err := Preprocess(string(w.body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(out, "@include") || strings.Contains(out, bodyDirective) {
+				t.Errorf("%s left a directive unresolved", name)
+			}
+			if !strings.Contains(out, "local function mkqAdd()\n"+body) {
+				t.Errorf("%s does not hold %s verbatim as the body of mkqAdd", name, w.body)
+			}
+		})
+	}
+}
+
+func TestPreprocess_WrappedNeedsOneBodyDirective(t *testing.T) {
+	t.Parallel()
+
+	fsys := fstest.MapFS{
+		"scripts/body.lua": &fstest.MapFile{Data: []byte("return 1")},
+		"scripts/ok.lua":   &fstest.MapFile{Data: []byte("local function f()\n  --- @mkq-body\nend\nreturn f()\n")},
+		"scripts/none.lua": &fstest.MapFile{Data: []byte("return 0\n")},
+		"scripts/two.lua":  &fstest.MapFile{Data: []byte("--- @mkq-body\n--- @mkq-body\n")},
+	}
+	got, err := preprocessWrapped(fsys, wrappedScript{template: "ok", body: "body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "local function f()\nreturn 1\nend\nreturn f()\n"; got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	for _, tmpl := range []string{"none", "two", "missing"} {
+		if _, err := preprocessWrapped(fsys, wrappedScript{template: tmpl, body: "body"}); err == nil {
+			t.Errorf("template %s: expected an error", tmpl)
+		}
+	}
+	if _, err := preprocessWrapped(fsys, wrappedScript{template: "ok", body: "missing"}); err == nil {
+		t.Error("missing body: expected an error")
+	}
+}

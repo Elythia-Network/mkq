@@ -1,13 +1,19 @@
 // Package lua loads and resolves BullMQ-style Lua scripts.
 //
 // The vendored scripts under scripts/ are taken verbatim from BullMQ
-// (see scripts/UPSTREAM.md). They use a custom directive of the form
+// (see scripts/UPSTREAM.md), except those under scripts/mkq/, which are
+// mkq's own and are loaded the same way. They use a custom directive of the form
 //
 //	--- @include "path"
 //
 // which BullMQ resolves at build time via its TypeScript script-loader.
 // mkq performs the same resolution at runtime in pure Go so we can vendor
 // the scripts without a build step.
+//
+// scripts/mkq/ also holds mkq's own templates, which wrap a vendored
+// script without changing it (see wrappedScripts). script/sync-lua.sh
+// syncs only scripts/*.lua and scripts/includes/*.lua, so it neither
+// overwrites nor rejects anything under scripts/mkq/.
 package lua
 
 import (
@@ -52,6 +58,9 @@ func Preprocess(name string) (string, error) {
 // preprocess is the testable core. It is parameterised on fs so tests
 // can supply a synthetic filesystem.
 func preprocess(fsys fs.FS, name string) (string, error) {
+	if w, ok := wrappedScripts[ScriptName(name)]; ok {
+		return preprocessWrapped(fsys, w)
+	}
 	entry := path.Join(scriptsRoot, name+".lua")
 	included := make(map[string]bool)
 	stack := make(map[string]bool)
@@ -146,4 +155,61 @@ func resolveInclude(dir, ref string) (string, error) {
 		return "", fmt.Errorf("lua include resolved outside scripts root: %q -> %q", ref, target)
 	}
 	return target, nil
+}
+
+// wrappedScript is an mkq script that runs a vendored BullMQ entry point
+// as the body of a template of its own.
+type wrappedScript struct {
+	// template is the mkq template, relative to scripts/ without
+	// extension. It must contain bodyDirective on a line of its own.
+	template string
+	// body is the vendored entry point put in place of bodyDirective.
+	body ScriptName
+}
+
+// bodyDirective marks where a template takes the wrapped script.
+const bodyDirective = "--- @mkq-body"
+
+// wrappedScripts are mkq's own scripts built from a template and a
+// vendored BullMQ script.
+//
+// テンプレートは scripts/mkq/ に置く。script/sync-lua.sh は scripts/*.lua と
+// scripts/includes/*.lua だけを上流と突き合わせるので、ここなら同期で
+// 消えず、上流に無いファイルとして落ちることもない。BullMQ のスクリプトは
+// 書き換えず、包む側だけを足す (CLAUDE.md の "Extended Lua scripts are
+// additive")。
+var wrappedScripts = map[ScriptName]wrappedScript{
+	AddStandardJobWithStatus:    {template: "mkq/addWithStatus", body: AddStandardJob},
+	AddDelayedJobWithStatus:     {template: "mkq/addWithStatus", body: AddDelayedJob},
+	AddPrioritizedJobWithStatus: {template: "mkq/addWithStatus", body: AddPrioritizedJob},
+}
+
+func preprocessWrapped(fsys fs.FS, w wrappedScript) (string, error) {
+	tmpl, err := preprocess(fsys, w.template)
+	if err != nil {
+		return "", err
+	}
+	body, err := preprocess(fsys, string(w.body))
+	if err != nil {
+		return "", err
+	}
+	lines := strings.SplitAfter(tmpl, "\n")
+	at := -1
+	for i, l := range lines {
+		if strings.TrimSpace(l) != bodyDirective {
+			continue
+		}
+		if at >= 0 {
+			return "", fmt.Errorf("lua template %s has more than one %q", w.template, bodyDirective)
+		}
+		at = i
+	}
+	if at < 0 {
+		return "", fmt.Errorf("lua template %s has no %q", w.template, bodyDirective)
+	}
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	lines[at] = body
+	return strings.Join(lines, ""), nil
 }

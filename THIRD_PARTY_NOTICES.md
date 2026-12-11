@@ -6,8 +6,11 @@ preserved below.
 ## BullMQ (Lua scripts)
 
 mkq vendors Lua scripts from [BullMQ](https://github.com/taskforcesh/bullmq)
-verbatim under `internal/lua/scripts/`. The pinned upstream commit is
-recorded in `internal/lua/scripts/UPSTREAM.md`.
+verbatim under `internal/lua/scripts/` (the top level and `includes/`).
+`internal/lua/scripts/mkq/` holds mkq's own scripts, which are not from
+BullMQ. `internal/lua/testdata/bullmq/` holds verbatim copies of BullMQ
+scripts that only the tests run. The pinned upstream commit is recorded
+in `internal/lua/scripts/UPSTREAM.md`.
 
 License: MIT.
 
