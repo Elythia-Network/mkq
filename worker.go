@@ -2243,27 +2243,37 @@ func newHandlerShim[T any](q *Queue[T], h Handler[T]) any {
 	})
 }
 
+// buildJob reconstructs a Job[T] from a HGETALL snapshot. The job is
+// returned even when the `data` field fails to decode: every field but
+// Data is filled, Data is the zero value of T, and the error is a
+// *JobDecodeError. Callers that cannot use such a job (Queue.Get, the
+// worker) must check the error before the job.
 func buildJob[T any](jobID string, jobMap map[string]string) (*Job[T], error) {
-	var data T
-	if raw, ok := jobMap["data"]; ok && raw != "" {
-		if err := unmarshalJobData(raw, &data); err != nil {
-			// 呼び出し元 (Get / ListJobs / Worker) がどこで包んでも、
-			// errors.Is(err, ErrJobDecode) で「読み直しても直らない失敗」を
-			// 通信エラーと見分けられるよう、ここで印を付ける (#191)。
-			return nil, &JobDecodeError{JobID: jobID, Err: err}
-		}
-	}
 	tsMs, _ := strconv.ParseInt(jobMap["timestamp"], 10, 64)
-	return &Job[T]{
+	job := &Job[T]{
 		ID:              jobID,
 		Name:            jobMap["name"],
-		Data:            data,
 		Timestamp:       time.UnixMilli(tsMs),
 		AttemptsMade:    parseInt(jobMap["atm"]),
 		AttemptsStarted: parseInt(jobMap["ats"]),
 		StalledCounter:  parseInt(jobMap["stc"]),
 		ProcessedBy:     jobMap["pb"],
-	}, nil
+	}
+	if raw, ok := jobMap["data"]; ok && raw != "" {
+		if err := unmarshalJobData(raw, &job.Data); err != nil {
+			// 失敗した decoder が途中まで書いた値を残すと、利用者が Err を
+			// 見落としたときに半端な値を本物と取り違える。ゼロ値に戻して、
+			// 「読めなかった」ことを値の側でも分かる形にする (#193)。
+			var zero T
+			job.Data = zero
+			// 呼び出し元 (Get / ListJobs / Worker) がどこで包んでも、
+			// errors.Is(err, ErrJobDecode) で「読み直しても直らない失敗」を
+			// 通信エラーと見分けられるよう、ここで印を付ける (#191)。
+			// data 以外は埋めた job も返す。ListJobs はこれを一覧に残す (#193)。
+			return job, &JobDecodeError{JobID: jobID, Err: err}
+		}
+	}
+	return job, nil
 }
 
 // parseMoveToActiveResult interprets the polymorphic EVALSHA response.

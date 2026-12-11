@@ -241,7 +241,15 @@ inspector.DeleteTask("email", taskID)
 ```go
 counts, _   := queue.Counts(ctx)                                       // QueueCounts{Wait, Active, Completed, Failed, Delayed, Prioritized, Paused}
 listed, _   := queue.ListJobs(ctx, mkq.JobBucketWait, 0, 99, true)     // ascending=true
-job, st, _  := queue.Get(ctx, listed[0].Job.ID)                        // *Job[T] + *JobState
+var jobID string
+for _, lj := range listed {
+	if lj.Err != nil {                                                 // matches mkq.ErrJobDecode: data did not decode, lj.Job.Data is the zero value
+		continue
+	}
+	jobID = lj.Job.ID                                                  // lj.Job.Data is the decoded payload
+	break
+}
+job, st, _  := queue.Get(ctx, jobID)                                   // *Job[T] + *JobState
 
 queue.RetryJob(ctx, job.ID)                                            // failed -> wait (prioritized if the job has a priority)
 queue.PromoteJob(ctx, job.ID)                                          // delayed -> wait

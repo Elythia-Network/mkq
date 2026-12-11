@@ -108,6 +108,17 @@ func main() {
         {Payload: Email{To: "dave@example.com"}},
         {Payload: Email{To: "erin@example.com"}, Opts: []mkq.AddOption{mkq.WithPriority(1)}},
     })
+
+    // Tell a new job from an existing WithJobID id, a deduplication hit,
+    // a failure and a lost reply (AddStatusCreated / Existing /
+    // Deduplicated / Failed / Unknown). AddBulkWithStatus does the same
+    // per entry. For Deduplicated, the job the returned id names may be
+    // gone already (a deduplication key with a TTL can outlive it).
+    _, status, err := queue.AddWithStatus(ctx,
+        Email{To: "frank@example.com"},
+        mkq.WithJobID("welcome:frank"),
+    )
+    _ = status
     _ = err
 }
 ```
@@ -183,8 +194,22 @@ the same queues):
 ```go
 counts, _   := queue.Counts(ctx) // {Wait, Active, Completed, Failed, Delayed, ...}
 listed, _   := queue.ListJobs(ctx, mkq.JobBucketWait, 0, 99, true) // ascending=true
-job, st, _  := queue.Get(ctx, listed[0].Job.ID)
+var jobID string
+for _, lj := range listed {
+	if lj.Err != nil { // matches mkq.ErrJobDecode: data did not decode, lj.Job.Data is the zero value
+		continue
+	}
+	jobID = lj.Job.ID // lj.Job.Data is the decoded payload
+	break
+}
+job, st, _  := queue.Get(ctx, jobID)
 _ = st // post-finalisation snapshot (returnvalue, processedOn, etc.)
+
+// Which list or set a job is in now (BullMQ's Job.getState values, plus
+// "missing" / "dangling" for no HASH and "unknown" for a HASH in no list
+// or set).
+status, _   := queue.GetJobStatus(ctx, job.ID)            // mkq.JobStatusWaiting, ...
+statuses, _ := queue.GetJobStatuses(ctx, []string{"1", "2"}) // same order as the IDs
 ```
 
 Mutations:
@@ -260,8 +285,11 @@ Metrics emitted (initial set):
 
 Spans:
 
-- `mkq.queue.add` — around `Queue.Add`
-- `mkq.queue.add_bulk` — around `Queue.AddBulk` (`mkq.bulk.size` is the entry count)
+- `mkq.queue.add` — around `Queue.Add` / `Queue.AddWithStatus`
+  (`mkq.add.status` is the `AddStatus`; it is not set when the options
+  fail validation before anything is sent)
+- `mkq.queue.add_bulk` — around `Queue.AddBulk` / `Queue.AddBulkWithStatus`
+  (`mkq.bulk.size` is the entry count)
 - `mkq.worker.process` — parent of any user spans created inside the
   handler
 
@@ -312,7 +340,8 @@ the asynq → mkq migration walkthrough.
 
 ## Features
 
-- **Job lifecycle**: Add / AddBulk / Process / retry-on-error / WithAttempts /
+- **Job lifecycle**: Add / AddBulk (and AddWithStatus / AddBulkWithStatus,
+  which report created / existing / deduplicated / failed / unknown) / Process / retry-on-error / WithAttempts /
   WithBackoff (Fixed, Exponential, jitter, custom strategy — with or
   without job context) / panic recovery / ErrUnrecoverable.
   WithRetryDelayOverride covers "usually the configured backoff, but
@@ -339,7 +368,8 @@ the asynq → mkq migration walkthrough.
 - **QueueEvents**: subscribe to BullMQ's `events` stream
   (added / active / completed / failed / progress / stalled / drained).
 - **Inspector** (read): `Queue.Counts`, `Queue.ListJobs`,
-  `Queue.Get`, `Client.Queues`, `Client.DiscoverQueues` (SCAN-based, sees
+  `Queue.Get`, `Queue.GetJobStatus`, `Queue.GetJobStatuses`,
+  `Client.Queues`, `Client.DiscoverQueues` (SCAN-based, sees
   queues mkq never Define'd — including ones created by BullMQ workers
   in other languages).
 - **Inspector** (admin): `Queue.RemoveJob`, `Queue.DrainPending`,

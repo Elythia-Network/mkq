@@ -1,6 +1,7 @@
 # Upstream provenance
 
-Lua scripts in this directory are vendored verbatim from BullMQ.
+Lua scripts in this directory are vendored verbatim from BullMQ, except
+those under `mkq/`, which are mkq's own (see below).
 
 - Upstream: https://github.com/taskforcesh/bullmq
 - Source path: `src/commands/`
@@ -58,6 +59,18 @@ Entry points:
 - `getMetrics-2.lua`
 - `pause-7.lua`
 
+`mkq/` — mkq's own scripts, not from BullMQ (for operations BullMQ has
+no script for; they never replace a BullMQ script). `script/sync-lua.sh`
+mirrors only the top-level and `includes/` files, so it leaves this
+directory alone:
+
+- `mkq/getJobStatus-9.lua` (`Queue.GetJobStatus`; BullMQ's
+  `getStateV2-8.lua` lookup when the job HASH exists, and a
+  `dangling` / `missing` answer when it does not)
+- `mkq/addWithStatus.lua` (`Queue.AddWithStatus` and the other adds; a
+  template that runs a vendored add script unchanged as the body of a
+  function and adds read-only checks around it)
+
 `includes/` — every script transitively reachable from the entry points
 above via `--- @include "..."` directives.
 
@@ -73,6 +86,7 @@ git fetch
 git checkout <new-sha>
 cd -
 script/sync-lua.sh
+cp third_party/bullmq/src/commands/getStateV2-8.lua internal/lua/testdata/bullmq/
 # Update the SHA + date noted at the top of this file, then commit
 # everything (.gitmodules submodule pointer + sync'd lua + this file).
 ```
@@ -81,6 +95,10 @@ The `lua sync verify` GitHub Actions workflow runs `script/sync-lua.sh`
 on every PR and fails if the result diverges from this directory,
 catching both "submodule pin advanced but lua not refreshed" and
 "vendored lua hand-edited without updating the submodule".
+
+It also checks that `internal/lua/testdata/bullmq/getStateV2-8.lua`, a
+test-only copy that the Go tests run next to `mkq/getJobStatus-9.lua`, is
+the same as the pinned submodule's (the `cp` line above refreshes it).
 
 To add a NEW entry-point script (one that's not yet listed above), copy
 it manually the first time along with any new transitive includes

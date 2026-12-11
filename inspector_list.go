@@ -13,9 +13,29 @@ import (
 // ListedJob bundles a typed Job with its post-processing JobState
 // snapshot — the ListJobs caller usually wants both halves in a
 // single round-trip.
+//
+// Err is non-nil when the job's `data` field could not be decoded into
+// T. Such a job is still listed, in its place: Job is non-nil with
+// every field but Data filled (ID, Name, Timestamp, the attempt
+// counters, ...), Job.Data is the zero value of T, and State is filled
+// as for any other job. Err matches ErrJobDecode via errors.Is and
+// unwraps to a *JobDecodeError, so errors.Is / errors.As also reach the
+// decoder's own error. Check Err before reading Job.Data: a zero Data
+// alone does not tell a broken job from one whose payload is zero.
+// Passing that zero Data back to Job.UpdateData (or Queue.UpdateJobData)
+// overwrites the job's stored `data` bytes, and the original payload is
+// lost.
+//
+// Any error a JobDataUnmarshaler (or a json.Unmarshaler within T)
+// returns lands in Err, including a transient one (say, fetching the
+// body from other storage); it never fails the ListJobs call. An
+// unmarshaler that can fail transiently should return its own sentinel,
+// and the caller should check Err for it with errors.Is before treating
+// the job as undecodable.
 type ListedJob[T any] struct {
 	Job   *Job[T]
 	State *JobState
+	Err   error
 }
 
 // ListJobs returns the jobs sitting in `bucket` between [start, end]
@@ -40,13 +60,18 @@ type ListedJob[T any] struct {
 // ascending order walks the bucket oldest to newest.
 //
 // Each returned ListedJob carries both the typed Job (with the user
-// payload decoded into T) and the JobState snapshot (terminal-state
-// fields like FinishedOn / ReturnValue). For jobs still in flight
-// JobState is non-nil but its time fields stay zero.
+// payload decoded into T, unless ListedJob.Err is set) and the
+// JobState snapshot (terminal-state fields like FinishedOn /
+// ReturnValue). For jobs still in flight JobState is non-nil but its
+// time fields stay zero.
 //
-// If the `data` field of any listed job cannot be decoded into T, the
-// call currently fails with an error matching ErrJobDecode (wrapping a
-// *JobDecodeError naming that job).
+// A job whose `data` field cannot be decoded into T does not fail the
+// call: it is listed with ListedJob.Err set (matching ErrJobDecode) and
+// a zero Job.Data, and the other jobs are listed as usual, in order.
+// Up to v1.7.0 such a job made the whole call fail instead; a caller
+// that relied on the error must now check ListedJob.Err. The returned
+// error is reserved for failures of the call itself (Redis errors, a
+// cancelled context).
 func (q *Queue[T]) ListJobs(ctx context.Context, bucket JobBucket, start, end int64, ascending bool) ([]ListedJob[T], error) {
 	asc := "0"
 	if ascending {
@@ -157,12 +182,15 @@ func (q *Queue[T]) fetchJobs(ctx context.Context, ids []string) ([]ListedJob[T],
 		if len(hash) == 0 {
 			continue
 		}
+		// デコードできない 1 件のために一覧全体を捨てない。管理画面がその
+		// 1 件を見つけて消すにも、まず一覧に出ている必要がある (#193)。
+		// 文言は v1.7.0 で ListJobs が返していたものに揃える。
 		job, err := buildJob[T](ids[i], hash)
 		if err != nil {
-			return nil, fmt.Errorf("mkq: buildJob %s: %w", ids[i], err)
+			err = fmt.Errorf("mkq: buildJob %s: %w", ids[i], err)
 		}
 		job.queue = q
-		out = append(out, ListedJob[T]{Job: job, State: buildJobState(hash)})
+		out = append(out, ListedJob[T]{Job: job, State: buildJobState(hash), Err: err})
 	}
 	return out, nil
 }
