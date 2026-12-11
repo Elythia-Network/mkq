@@ -150,8 +150,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
   where a deduplication hit is `ErrDuplicateJob` as with `Add` (BullMQ
   returns the existing job without an error and throws on the first
   failure). `BulkAddError.OnlyDuplicates` tells a batch that only had
-  hits from one that failed. An error reply from Redis means the entry
-  was not added; a transport error or timeout leaves its pipeline in
+  hits from one that failed. Most error replies from Redis come before
+  the script runs, so the entry was not added, but one raised inside the
+  running script, or one from a proxy in between, can come after it ran;
+  a transport error or timeout leaves its pipeline in
   doubt, and go-redis is kept from resending the pipeline on its own,
   since a resent add script queues the job again; mkq sends a call again
   only when it was not sent at all (a failed dial or a pool timeout). The

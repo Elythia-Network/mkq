@@ -177,11 +177,12 @@ type Call struct {
 // noRetryCmd is an EVALSHA that go-redis must not send again on its own
 // once it may have reached Redis.
 //
-// **pipeline は読み取りのタイムアウトでも丸ごと送り直される。** go-redis は
-// 単発のコマンドなら書き込みの失敗しか送り直さないが、pipeline は応答の
-// 読み取りが切れても全コマンドを再送する (MaxRetries 回まで)。add の
-// スクリプトは 2 回走ると別の ID でもう 1 件積むので、数千件のバッチが
-// 丸ごと重複しうる。NoRetry のコマンドが 1 つでも入った pipeline は、
+// **go-redis は、Redis に届いたかもしれないコマンドも送り直す。** 書き込みの
+// 失敗に加え、応答の読み取りのタイムアウトや切断 (EOF)、LOADING や TRYAGAIN
+// などのエラー応答でも、MaxRetries 回まで送り直す (go-redis v9.24.1 の
+// shouldRetry)。単発のコマンドも同じで、pipeline では全コマンドを再送する。
+// add のスクリプトは 2 回走ると別の ID でもう 1 件積むので、数千件の
+// バッチが丸ごと重複しうる。NoRetry のコマンドが 1 つでも入った pipeline は、
 // go-redis が送り直さない。cluster でも、実行されたかもしれないものは
 // 送り直さない (MOVED / ASK のように実行されていないと分かるものは、
 // 今までどおり移り先へ回す)。
