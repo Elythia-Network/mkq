@@ -43,6 +43,10 @@ type ListedJob[T any] struct {
 // payload decoded into T) and the JobState snapshot (terminal-state
 // fields like FinishedOn / ReturnValue). For jobs still in flight
 // JobState is non-nil but its time fields stay zero.
+//
+// If the `data` field of any listed job cannot be decoded into T, the
+// call currently fails with an error matching ErrJobDecode (wrapping a
+// *JobDecodeError naming that job).
 func (q *Queue[T]) ListJobs(ctx context.Context, bucket JobBucket, start, end int64, ascending bool) ([]ListedJob[T], error) {
 	asc := "0"
 	if ascending {

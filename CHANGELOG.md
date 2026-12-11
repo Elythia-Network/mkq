@@ -6,6 +6,22 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ErrJobDecode` and `JobDecodeError`, which mark a failure to decode a
+  job's `data` field into the payload type, whether by `encoding/json`
+  or by a `JobDataUnmarshaler`. `Queue.Get` and `Queue.ListJobs` return
+  it (wrapped where they add context). In a worker, the attempt fails
+  with it: it reaches `BackoffContext.Err` when the attempt is retried,
+  and the tracer's span when the job fails for good.
+  `errors.Is(err, mkq.ErrJobDecode)` tells a job that will never decode
+  from a Redis error, a cancelled context or `ErrJobNotFound`, which do
+  not carry the mark. `JobDecodeError` carries the job id and unwraps
+  to the decoder's error, so `errors.Is` / `errors.As` still reach a
+  `*json.UnmarshalTypeError` or a sentinel the unmarshaler returned.
+  How each path reacts to the failure, and the error text (including
+  the `failedReason` the worker stores), are unchanged (#191).
+
 ## [1.7.0] - 2026-12-09
 
 ### Added
