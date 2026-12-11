@@ -10,17 +10,18 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - `ErrJobDecode` and `JobDecodeError`, which mark a failure to decode a
   job's `data` field into the payload type, whether by `encoding/json`
-  or by a `JobDataUnmarshaler`. `Queue.Get` and `Queue.ListJobs` return
-  it (wrapped where they add context). In a worker, the attempt fails
-  with it: it reaches `BackoffContext.Err` when the attempt is retried,
-  and the tracer's span when the job fails for good.
+  or by a `JobDataUnmarshaler`. `Queue.Get` returns it, and
+  `Queue.ListJobs` sets it (wrapped) in `ListedJob.Err`. In a worker,
+  the attempt fails with it: it reaches `BackoffContext.Err` when the
+  attempt is retried, and the tracer's span when the job fails for good.
   `errors.Is(err, mkq.ErrJobDecode)` tells a job that will never decode
   from a Redis error, a cancelled context or `ErrJobNotFound`, which do
   not carry the mark. `JobDecodeError` carries the job id and unwraps
   to the decoder's error, so `errors.Is` / `errors.As` still reach a
   `*json.UnmarshalTypeError` or a sentinel the unmarshaler returned.
-  How each path reacts to the failure, and the error text (including
-  the `failedReason` the worker stores), are unchanged (#191).
+  How `Queue.Get` and the worker react to the failure, and the error
+  text (including the `failedReason` the worker stores), are unchanged
+  (#191); for `Queue.ListJobs`, see Changed below.
 - `Queue.AddWithStatus` and `Queue.AddBulkWithStatus`, which report
   what an add did with each job as an `AddStatus`: `AddStatusCreated`,
   `AddStatusExisting` (a `WithJobID` id that already exists, where
@@ -40,6 +41,36 @@ project adheres to [Semantic Versioning](https://semver.org/).
   script once it may have reached Redis. `AddBulkWithStatus` returns a
   `BulkAddResult` per entry (#189).
 - The `mkq.queue.add` span carries `mkq.add.status` (#189).
+- `Queue.GetJobStatus` and `Queue.GetJobStatuses`, which report which
+  list or set of the queue a job ID is in now, as a `JobStatus` (#190).
+  With the job HASH present, the values match BullMQ's `Job.getState`
+  (`waiting`, `active`, `delayed`, `prioritized`, `completed`, `failed`,
+  `waiting-children`; a job in the legacy `paused` list is `waiting`),
+  plus `unknown` for a HASH in no list or set (what BullMQ calls an
+  orphaned job), which `Queue.Get` cannot tell apart from a waiting
+  job. Without the HASH the status is `dangling` when the ID is still
+  in one of the sets or the active list, and `missing` otherwise (the
+  wait and paused lists are not searched then, as that costs O(N) per
+  lookup). Each ID is looked up by one run
+  of a new mkq Lua script (`mkq/getJobStatus-9`, BullMQ's `getStateV2-8`
+  lookup order after a `TYPE` check of the HASH); `GetJobStatuses` sends
+  up to 20 IDs per pipeline, returns the statuses in the order of the
+  IDs, and does not let go-redis resend a pipeline that may have run. The
+  result is what Redis held at that moment, and `GetJobStatuses` is not
+  one snapshot of the whole queue.
+- `ListedJob.Err`, set on a job of `Queue.ListJobs` whose `data` could
+  not be decoded (#193).
+- `WithUnrecoverableDecodeErrors`, a Worker option that fails a job at
+  once, as `ErrUnrecoverable` does, when its `data` field cannot be
+  decoded, instead of retrying it under `WithAttempts`. The backoff hooks
+  are not consulted and the `failedReason` text is unchanged. Only the
+  decode failure of the job being processed counts: an error the handler
+  returns is retried as usual even when it matches `ErrJobDecode`.
+  Without the option (the default) a decode failure is still an ordinary
+  failed attempt, so a payload only a newer worker understands can be
+  retried after a rolling upgrade. A `DelayedError` from a
+  `JobDataUnmarshaler` still delays the job, and a panic while decoding
+  is retried as before (#194).
 
 ### Changed
 
@@ -54,6 +85,20 @@ project adheres to [Semantic Versioning](https://semver.org/).
   added the job and wrote the deduplication key, the resent run reports
   the call's own job as a hit (`ErrDuplicateJob`, not counted in
   `mkq_jobs_added_total`); `AddWithStatus` does not resend (#189).
+- `Queue.ListJobs` no longer fails as a whole when the `data` field of a
+  listed job cannot be decoded into the payload type. That job is now
+  listed in its place with the new field `ListedJob.Err` set (matching
+  `ErrJobDecode`, and unwrapping to a `*JobDecodeError` and the
+  decoder's own error), `Job.Data` left at the zero value, and every
+  other field (`Job.ID`, `Job.Name`, the attempt counters, `State`)
+  filled; the other jobs are listed as usual, in order. Up to v1.7.0 a
+  single such job made the call return no jobs and an error. A caller
+  that relied on that error must now check `ListedJob.Err`, or it will
+  take the zero `Job.Data` of a broken job for a real payload. A
+  positional `ListedJob{...}` literal no longer compiles. The error
+  `ListJobs` returns is now reserved for failures of the call itself
+  (Redis errors, a cancelled context). `Queue.Get` and the worker react
+  to a decode failure as before (#193).
 
 ### Fixed
 

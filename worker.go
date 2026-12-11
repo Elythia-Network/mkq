@@ -1312,6 +1312,10 @@ type handlerOutcome struct {
 	err         error  // raw error from the handler, success=false only
 	errReason   string // BullMQ failedReason (plain string)
 	stacktrace  string // BullMQ stacktrace (JSON array string)
+
+	// decodeFailed is set when the shim could not rebuild the job (its
+	// data did not decode) and the handler never ran.
+	decodeFailed bool
 }
 
 // runHandler invokes the user handler under panic recovery and returns
@@ -1337,13 +1341,14 @@ func (w *Worker) runHandler(ctx context.Context, handlerAny any, jobID string, j
 		}
 	}()
 
-	ret, err := invokeHandler(ctx, handlerAny, jobID, jobMap)
+	ret, decodeFailed, err := invokeHandler(ctx, handlerAny, jobID, jobMap)
 	if err != nil {
 		return handlerOutcome{
-			success:    false,
-			err:        err,
-			errReason:  err.Error(),
-			stacktrace: mustJSONString([]string{err.Error()}),
+			success:      false,
+			err:          err,
+			errReason:    err.Error(),
+			stacktrace:   mustJSONString([]string{err.Error()}),
+			decodeFailed: decodeFailed,
 		}
 	}
 	return handlerOutcome{
@@ -1596,7 +1601,7 @@ func (w *Worker) finalise(jobID, token string, jobMap map[string]string, out han
 	// 失敗のたびに stacktrace を積み、その試行の開始時刻を残す。
 	hist := buildFailureHistory(jobMap, out.errReason)
 
-	if !w.shouldRetry(jobOpts, atm, out.err) {
+	if !w.shouldRetry(jobOpts, atm, out) {
 		pf, err := w.finishFailed(jobID, token, jobOpts, out.errReason, hist)
 		if err != nil {
 			return pf, finaliseStatusError, err
@@ -2172,8 +2177,17 @@ func parseBackoffOpt(raw json.RawMessage) *BackoffStrategy {
 // shouldRetry encodes BullMQ's worker-side retry decision. attemptsMade
 // is the count BEFORE this failure (the value stored in HASH `atm`);
 // the +1 mirrors BullMQ's `attemptsMade + 1 < opts.attempts` check.
-func (w *Worker) shouldRetry(o jobOpts, attemptsMade int, err error) bool {
-	if errors.Is(err, ErrUnrecoverable) {
+// Beyond BullMQ, a job whose data failed to decode (out.decodeFailed) is
+// not retried when the Worker was given WithUnrecoverableDecodeErrors.
+func (w *Worker) shouldRetry(o jobOpts, attemptsMade int, out handlerOutcome) bool {
+	if errors.Is(out.err, ErrUnrecoverable) {
+		return false
+	}
+	// **errors.Is(out.err, ErrJobDecode) で判定しない。** ハンドラーが別の
+	// ジョブを Queue.Get して、その JobDecodeError を包んで返すことがあり、
+	// それを「このジョブのデータが読めない」と取り違えるため。shim が
+	// buildJob に失敗したときだけ立つ印を見る (#194)。
+	if out.decodeFailed && w.cfg.unrecoverableDecodeErrors {
 		return false
 	}
 	if o.attempts <= 0 {
@@ -2193,13 +2207,18 @@ func parseInt(s string) int {
 	return n
 }
 
+// handlerShim is the type-erased adapter newHandlerShim builds. Besides
+// the handler's result it reports whether the job's data failed to
+// decode, in which case the handler did not run.
+type handlerShim = func(ctx context.Context, jobID string, jobMap map[string]string) (ret any, decodeFailed bool, err error)
+
 // invokeHandler dispatches to the typed Handler[T] via the closure
 // captured at Process time. We pay one type assertion per job to keep
 // Worker / Queue independent of T.
-func invokeHandler(ctx context.Context, handlerAny any, jobID string, jobMap map[string]string) (any, error) {
-	invoke, ok := handlerAny.(func(ctx context.Context, jobID string, jobMap map[string]string) (any, error))
+func invokeHandler(ctx context.Context, handlerAny any, jobID string, jobMap map[string]string) (any, bool, error) {
+	invoke, ok := handlerAny.(handlerShim)
 	if !ok {
-		return nil, fmt.Errorf("mkq: handler shim has unexpected type %T", handlerAny)
+		return nil, false, fmt.Errorf("mkq: handler shim has unexpected type %T", handlerAny)
 	}
 	return invoke(ctx, jobID, jobMap)
 }
@@ -2211,37 +2230,50 @@ func invokeHandler(ctx context.Context, handlerAny any, jobID string, jobMap map
 // methods (Job.UpdateProgress / Job.UpdateData / Job.Log) work
 // without forcing handlers to capture the queue separately.
 func newHandlerShim[T any](q *Queue[T], h Handler[T]) any {
-	return func(ctx context.Context, jobID string, jobMap map[string]string) (any, error) {
+	return handlerShim(func(ctx context.Context, jobID string, jobMap map[string]string) (any, bool, error) {
 		job, err := buildJob[T](jobID, jobMap)
 		if err != nil {
-			return nil, fmt.Errorf("mkq: rebuild job %s: %w", jobID, err)
+			// デコードの失敗はエラーの値ではなく戻り値で知らせる。ハンドラーは
+			// この戻り値を作れないので、ハンドラーが返したエラーと取り違えない (#194)。
+			return nil, true, fmt.Errorf("mkq: rebuild job %s: %w", jobID, err)
 		}
 		job.queue = q
-		return h(ctx, job)
-	}
+		ret, err := h(ctx, job)
+		return ret, false, err
+	})
 }
 
+// buildJob reconstructs a Job[T] from a HGETALL snapshot. The job is
+// returned even when the `data` field fails to decode: every field but
+// Data is filled, Data is the zero value of T, and the error is a
+// *JobDecodeError. Callers that cannot use such a job (Queue.Get, the
+// worker) must check the error before the job.
 func buildJob[T any](jobID string, jobMap map[string]string) (*Job[T], error) {
-	var data T
-	if raw, ok := jobMap["data"]; ok && raw != "" {
-		if err := unmarshalJobData(raw, &data); err != nil {
-			// 呼び出し元 (Get / ListJobs / Worker) がどこで包んでも、
-			// errors.Is(err, ErrJobDecode) で「読み直しても直らない失敗」を
-			// 通信エラーと見分けられるよう、ここで印を付ける (#191)。
-			return nil, &JobDecodeError{JobID: jobID, Err: err}
-		}
-	}
 	tsMs, _ := strconv.ParseInt(jobMap["timestamp"], 10, 64)
-	return &Job[T]{
+	job := &Job[T]{
 		ID:              jobID,
 		Name:            jobMap["name"],
-		Data:            data,
 		Timestamp:       time.UnixMilli(tsMs),
 		AttemptsMade:    parseInt(jobMap["atm"]),
 		AttemptsStarted: parseInt(jobMap["ats"]),
 		StalledCounter:  parseInt(jobMap["stc"]),
 		ProcessedBy:     jobMap["pb"],
-	}, nil
+	}
+	if raw, ok := jobMap["data"]; ok && raw != "" {
+		if err := unmarshalJobData(raw, &job.Data); err != nil {
+			// 失敗した decoder が途中まで書いた値を残すと、利用者が Err を
+			// 見落としたときに半端な値を本物と取り違える。ゼロ値に戻して、
+			// 「読めなかった」ことを値の側でも分かる形にする (#193)。
+			var zero T
+			job.Data = zero
+			// 呼び出し元 (Get / ListJobs / Worker) がどこで包んでも、
+			// errors.Is(err, ErrJobDecode) で「読み直しても直らない失敗」を
+			// 通信エラーと見分けられるよう、ここで印を付ける (#191)。
+			// data 以外は埋めた job も返す。ListJobs はこれを一覧に残す (#193)。
+			return job, &JobDecodeError{JobID: jobID, Err: err}
+		}
+	}
+	return job, nil
 }
 
 // parseMoveToActiveResult interprets the polymorphic EVALSHA response.

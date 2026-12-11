@@ -59,6 +59,14 @@ const (
 	Pause                 ScriptName = "pause-7"
 )
 
+// mkq's own scripts, kept under scripts/mkq/ so script/sync-lua.sh (which
+// mirrors only the vendored top-level and includes/ files) leaves them
+// alone. They add operations BullMQ has no script for; they never stand
+// in for a BullMQ script.
+const (
+	GetJobStatus ScriptName = "mkq/getJobStatus-9"
+)
+
 // mkq's own scripts that wrap a vendored add script and report what it
 // did (see scripts/mkq/addWithStatus.lua). They take the KEYS and ARGV
 // of the script they wrap and reply {kind, result, dedupMatched}.
@@ -121,6 +129,7 @@ func NewScripter(ctx context.Context, client redis.Scripter, logger Logger) (*Sc
 		UpdateProgress, UpdateData, AddLog,
 		GetCounts, GetRanges, GetMetrics,
 		RemoveJob, Drain, Promote, ReprocessJob, Pause,
+		GetJobStatus,
 		AddStandardJobWithStatus, AddDelayedJobWithStatus, AddPrioritizedJobWithStatus,
 	} {
 		if _, err := s.load(ctx, name); err != nil {
