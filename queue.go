@@ -12,7 +12,6 @@ import (
 	"github.com/elythia-network/mkq/internal/keys"
 	"github.com/elythia-network/mkq/internal/lua"
 	"github.com/elythia-network/mkq/internal/proto"
-	"github.com/redis/go-redis/v9"
 )
 
 // Queue is a typed handle to a BullMQ-compatible queue.
@@ -65,8 +64,11 @@ func (q *Queue[T]) bootstrap() {
 // Name returns the queue name as passed to Define.
 func (q *Queue[T]) Name() string { return q.name }
 
-// Add enqueues a new job with the given payload and options. The
-// returned Job mirrors the wire-level state Lua just wrote to Redis.
+// Add enqueues a new job with the given payload and options. For a new
+// job, the returned Job mirrors the wire-level state Lua just wrote to
+// Redis. When nothing was added (an existing WithJobID id or a
+// deduplication hit), only Job.ID comes from Redis, and the other
+// fields are this call's values.
 //
 // Add chooses one of three vendored Lua scripts based on the supplied
 // options:
@@ -76,50 +78,103 @@ func (q *Queue[T]) Name() string { return q.name }
 //   - otherwise                  → addStandardJob-9
 //
 // Combining WithPriority and WithDelay returns ErrPriorityWithDelay.
-func (q *Queue[T]) Add(ctx context.Context, payload T, opts ...AddOption) (job *Job[T], err error) {
+//
+// When WithJobID names a job that already exists, BullMQ's script adds
+// nothing and returns that id, and Add returns it with a nil error, the
+// same as for a new job (ErrDuplicateJob instead when a deduplication
+// key of the call also held that id). Use AddWithStatus to tell the two
+// apart.
+//
+// Add leaves resending to go-redis, which may send the script again
+// after the reply was lost (see AddWithStatus for what that means).
+func (q *Queue[T]) Add(ctx context.Context, payload T, opts ...AddOption) (*Job[T], error) {
+	out := q.addOne(ctx, payload, opts, false)
+	if out.err != nil {
+		return nil, out.err
+	}
+	if out.dedupMatched {
+		return out.job, ErrDuplicateJob
+	}
+	return out.job, nil
+}
+
+// AddWithStatus is Add, and also reports what the add did (see
+// AddStatus). It is meant for callers that keep their own record of the
+// jobs, such as a transactional outbox with job ids derived from it.
+//
+// The error is nil for AddStatusCreated, AddStatusExisting and
+// AddStatusDeduplicated, which all return the Job. A deduplication hit
+// is not ErrDuplicateJob here: the status says it. For
+// AddStatusExisting and AddStatusDeduplicated, Job.ID is the id Redis
+// returned, but Job.Data, Job.Name and Job.Timestamp are this call's
+// values, not the stored job's: call Queue.Get for those. For
+// AddStatusDeduplicated the job with that id may no longer exist (see
+// AddStatusDeduplicated).
+//
+// For AddStatusFailed and AddStatusUnknown the Job is nil and the error
+// says why. They are told apart as for AddBulkWithStatus; ctx counts as
+// done before sending only when it is already done when the options
+// have been validated, just before the script is sent. An AddStatusUnknown error matches ErrAddOutcomeUnknown and
+// still matches the underlying error (errors.Is / errors.As).
+//
+// Unlike Add, AddWithStatus never lets go-redis send the script again
+// once it may have reached Redis. go-redis resends a single command
+// after a failure that can happen after Redis ran it (the connection
+// is closed, or the reply times out, while reading it), and a second
+// run would see the job the first run created: a job with a WithJobID
+// id would be reported as AddStatusExisting, and a job without one
+// would be added twice. AddWithStatus sends it again only when it was
+// not sent at all (a failed dial or a pool timeout), and reports
+// AddStatusUnknown otherwise. For the same reason, an error reply that
+// go-redis would retry for Add (LOADING, TRYAGAIN, CLUSTERDOWN,
+// MASTERDOWN and the like) is reported as AddStatusFailed. (READONLY
+// from a replica comes from the script's first write and is
+// AddStatusUnknown; see AddStatusUnknown.)
+func (q *Queue[T]) AddWithStatus(ctx context.Context, payload T, opts ...AddOption) (*Job[T], AddStatus, error) {
+	out := q.addOne(ctx, payload, opts, true)
+	return out.job, out.status, out.statusErr()
+}
+
+// addOne is Add and AddWithStatus. exact sends the script the way
+// AddBulk does, without go-redis's own resending (see AddWithStatus).
+func (q *Queue[T]) addOne(ctx context.Context, payload T, opts []AddOption, exact bool) (out addOutcome[T]) {
 	ctx, span := q.client.tracer.Start(ctx, SpanQueueAdd, slog.String(AttrQueue, q.name))
 	defer func() {
 		// dedup hit は trace 上の "error" として扱わない (dashboard の
-		// error rate を汚さないため)。SetError 経由ではなく
-		// `mkq.dedup.hit=true` attr で記録に切り替える。dedup branch 側
-		// で attr セット済み。
-		if err != nil && !errors.Is(err, ErrDuplicateJob) {
-			span.SetError(err)
+		// error rate を汚さないため)。out.err は当たりを含まないので、
+		// 当たりは下の `mkq.dedup.hit=true` attr だけで記録される。
+		if out.err != nil {
+			span.SetError(out.err)
 		}
 		span.End()
 	}()
 
 	pa, err := q.prepareAdd(payload, opts)
 	if err != nil {
-		return nil, err
+		return addOutcome[T]{status: AddStatusFailed, err: err}
 	}
 	span.SetAttrs(slog.String(AttrJobName, pa.jobName))
 
-	// dedup hit を Go 側で検出するため、EVAL 直前の dedup key の値を
-	// 取っておく。lua は hit / miss どちらでも返り値が string jobID
-	// なので、pre-GET の結果と返り値を比較して hit を識別する。
-	// pre-GET と EVAL の間の race は下流ドキュメント通り best-effort。
-	var preDedupID string
-	if pa.dedupKey != "" {
-		preDedupID, _ = q.client.rdb.Get(ctx, pa.dedupKey).Result()
+	var res any
+	switch {
+	case ctx.Err() != nil:
+		err = lua.MarkNotRun(ctx.Err())
+	case exact:
+		results, errs := q.client.scripts.RunBatch(ctx, q.client.rdb.Pipeline, []lua.Call{pa.call})
+		res, err = results[0], errs[0]
+	default:
+		res, err = q.client.scripts.Run(ctx, pa.call.Name, pa.call.Keys, pa.call.Args...)
 	}
 
-	res, err := q.client.scripts.Run(ctx, pa.call.Name, pa.call.Keys, pa.call.Args...)
-	if err != nil {
-		return nil, fmt.Errorf("mkq: %s: %w", pa.call.Name, err)
+	out = q.finishAdd(pa, payload, res, err)
+	if out.job != nil {
+		span.SetAttrs(slog.String(AttrJobID, out.job.ID))
 	}
-
-	job, err = q.addedJob(pa, payload, res, preDedupID)
-	if job != nil {
-		span.SetAttrs(slog.String(AttrJobID, job.ID))
-	}
-	if errors.Is(err, ErrDuplicateJob) {
-		// dedup hit は新規 add ではないので jobs_added_total はインクリ
-		// しない。span 上は error 扱いせず attribute で識別だけ残す
-		// (defer の SetError ガードと連動)。
+	span.SetAttrs(slog.String(AttrAddStatus, string(out.status)))
+	if out.dedupMatched {
 		span.SetAttrs(slog.Bool("mkq.dedup.hit", true))
 	}
-	return job, err
+	return out
 }
 
 // BulkJob is one job for AddBulk: its payload and the options Add would
@@ -127,6 +182,16 @@ func (q *Queue[T]) Add(ctx context.Context, payload T, opts ...AddOption) (job *
 type BulkJob[T any] struct {
 	Payload T
 	Opts    []AddOption
+}
+
+// BulkAddResult is what AddBulkWithStatus did with one entry. Job, Status
+// and Err follow AddWithStatus: Job is set and Err is nil for
+// AddStatusCreated, AddStatusExisting and AddStatusDeduplicated; Job is
+// nil and Err is set for AddStatusFailed and AddStatusUnknown.
+type BulkAddResult[T any] struct {
+	Job    *Job[T]
+	Status AddStatus
+	Err    error
 }
 
 // BulkAddError reports the entries of an AddBulk call that were not
@@ -199,32 +264,106 @@ const addBulkChunk = 1000
 // Job for each entry that was added or was a deduplication hit (nil for
 // the rest).
 //
-// An error reply from Redis means that entry was not added. A transport
+// An error reply that Redis gives before it runs a script (see
+// AddStatusFailed) means that entry was not added. Any other error
+// reply may come after the script ran: from inside the script, whose
+// earlier writes remain, or from a proxy in between. A transport
 // error, a timeout or a cancelled ctx means it is unknown whether Redis
 // ran the entries of that pipeline: resending them may add them twice.
 // go-redis does not resend the pipeline on its own for the same reason;
 // mkq sends an entry again only when it was not sent at all (a failed
 // dial or a pool timeout). Error
-// replies that go-redis would retry for a single Add (LOADING, READONLY,
-// TRYAGAIN and the like) fail the entry instead.
+// replies that go-redis would retry for a single Add (LOADING,
+// TRYAGAIN and the like) fail the entry instead. AddBulkWithStatus
+// reports which of these each failed entry was.
 //
 // Unlike BullMQ, which returns the existing job for a deduplication hit
 // without an error and throws on the first failure, AddBulk reports both
-// per entry, as Add reports them. Entries with WithDeduplication /
-// WithUnique cost one more round trip to tell hits apart; like Add, this
-// is best effort against other producers using the same key, and an
-// entry that repeats a key used earlier in the same call is a hit.
-func (q *Queue[T]) AddBulk(ctx context.Context, entries []BulkJob[T]) (jobs []*Job[T], err error) {
+// per entry, as Add reports them. An entry that repeats a deduplication
+// key used earlier in the same call is a hit (unless the order changed
+// after a Redis restart, as above). An entry whose WithJobID
+// names a job that already exists is reported as added, as with Add;
+// AddBulkWithStatus tells it apart.
+func (q *Queue[T]) AddBulk(ctx context.Context, entries []BulkJob[T]) ([]*Job[T], error) {
+	outs, err := q.addBulk(ctx, entries)
+	if err != nil || outs == nil {
+		return nil, err
+	}
+	return legacyBulk(outs)
+}
+
+// AddBulkWithStatus is AddBulk, and also reports per entry what the add
+// did, as AddWithStatus does for one job. The results are in the order
+// of entries.
+//
+// The error is non-nil only when an entry is invalid; then nothing is
+// sent and the results are nil, as with AddBulk. Otherwise each entry's
+// failure is in its BulkAddResult.Err, and AddBulkWithStatus returns a
+// nil error even when some entries failed.
+//
+// How a failed entry is reported:
+//
+//   - AddStatusFailed: Redis did not add it. The entry was never sent
+//     (the script could not be loaded, no connection could be dialed
+//     or taken from the pool, the client was closed, or ctx was
+//     already done when its chunk of up to 1000 entries started),
+//     Redis refused to run the script with a reply known to come before
+//     a script runs (the list is in AddStatusFailed, such as NOSCRIPT,
+//     NOPERM or LOADING), or BullMQ's script returned an error code
+//     without adding the job.
+//   - AddStatusUnknown: the entry may have been added. The pipeline may
+//     have reached Redis and the reply was lost (a transport error, a
+//     timeout, or ctx done after the chunk started, including while
+//     waiting for a pooled connection), the script failed with an
+//     error after it started to run, leaving its earlier writes in
+//     place, or any other error reply came back, which cannot be told
+//     apart from one given after the script ran (see AddStatusUnknown).
+//     Err matches
+//     ErrAddOutcomeUnknown. Resending it may add a job without a
+//     WithJobID id twice; resending one with a WithJobID id reports
+//     AddStatusExisting if the first send added it.
+//
+// For AddStatusExisting and AddStatusDeduplicated, Job.Data is the
+// entry's payload, not the stored job's (see AddWithStatus).
+//
+// Entries run in order, so an entry that repeats an id or a
+// deduplication key of an earlier entry in the same call is usually
+// AddStatusExisting or AddStatusDeduplicated. After a Redis restart,
+// the entries whose script had to be loaded again run after the others
+// of their pipeline (see AddBulk), so which of them is created can
+// change; each status reports what actually happened.
+func (q *Queue[T]) AddBulkWithStatus(ctx context.Context, entries []BulkJob[T]) ([]BulkAddResult[T], error) {
+	outs, err := q.addBulk(ctx, entries)
+	if err != nil || outs == nil {
+		return nil, err
+	}
+	results := make([]BulkAddResult[T], len(outs))
+	for i, o := range outs {
+		results[i] = BulkAddResult[T]{Job: o.job, Status: o.status, Err: o.statusErr()}
+	}
+	return results, nil
+}
+
+// addBulk is AddBulk and AddBulkWithStatus. The error is the validation
+// error of an entry; then nothing was sent.
+func (q *Queue[T]) addBulk(ctx context.Context, entries []BulkJob[T]) (outs []addOutcome[T], err error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
 	ctx, span := q.client.tracer.Start(ctx, SpanQueueAddBulk,
 		slog.String(AttrQueue, q.name), slog.Int(AttrBulkSize, len(entries)))
 	defer func() {
-		// 重複除去の当たりだけなら error として数えない (Add と同じ)。
-		var be *BulkAddError
-		if err != nil && (!errors.As(err, &be) || !be.OnlyDuplicates()) {
+		if err != nil {
 			span.SetError(err)
+		}
+		// 重複除去の当たりだけなら error として数えない (Add と同じ)。
+		// 本当に失敗した entry があるときだけ、AddBulk と同じ形のエラーを作る。
+		for _, o := range outs {
+			if o.err != nil {
+				_, bulkErr := legacyBulk(outs)
+				span.SetError(bulkErr)
+				break
+			}
 		}
 		span.End()
 	}()
@@ -238,70 +377,63 @@ func (q *Queue[T]) AddBulk(ctx context.Context, entries []BulkJob[T]) (jobs []*J
 		prepared[i] = pa
 	}
 
-	jobs = make([]*Job[T], len(entries))
-	errs := make([]error, len(entries))
-	// 同じ呼び出しの中で先に同じ重複除去キーで返った ID。後の entry が同じ ID を
-	// 返したら当たり。事前の GET はどちらにも空を返すので、それだけでは
-	// 見分けられない。
-	batchDedup := map[string]string{}
+	// 重複除去と既存の ID の判定は、包んだスクリプトが Redis の中で 1 件ずつ
+	// 行う。同じ呼び出しの中で同じキーや同じ ID が繰り返されても、後の
+	// entry は先の entry が書いた後の状態を見るので、ここで覚えておく
+	// 必要はない。
+	outs = make([]addOutcome[T], len(entries))
 	for start := 0; start < len(entries); start += addBulkChunk {
 		end := min(start+addBulkChunk, len(entries))
-		q.addChunk(ctx, entries[start:end], prepared[start:end], jobs[start:end], errs[start:end], batchDedup)
+		q.addChunk(ctx, entries[start:end], prepared[start:end], outs[start:end])
 	}
-	for _, e := range errs {
-		if e != nil {
-			return jobs, &BulkAddError{Errs: errs}
+	return outs, nil
+}
+
+// legacyBulk turns outcomes into what AddBulk returns.
+func legacyBulk[T any](outs []addOutcome[T]) ([]*Job[T], error) {
+	jobs := make([]*Job[T], len(outs))
+	errs := make([]error, len(outs))
+	failed := false
+	for i, o := range outs {
+		jobs[i] = o.job
+		switch {
+		case o.err != nil:
+			errs[i] = o.err
+		case o.dedupMatched:
+			errs[i] = ErrDuplicateJob
+		default:
+			continue
 		}
+		failed = true
+	}
+	if failed {
+		return jobs, &BulkAddError{Errs: errs}
 	}
 	return jobs, nil
 }
 
-// addChunk sends one pipeline of AddBulk and fills jobs and errs.
-func (q *Queue[T]) addChunk(ctx context.Context, entries []BulkJob[T], prepared []*preparedAdd, jobs []*Job[T], errs []error, batchDedup map[string]string) {
+// addChunk sends one pipeline of AddBulk and fills outs.
+func (q *Queue[T]) addChunk(ctx context.Context, entries []BulkJob[T], prepared []*preparedAdd, outs []addOutcome[T]) {
 	calls := make([]lua.Call, len(prepared))
-	hasDedup := false
 	for i, pa := range prepared {
 		calls[i] = pa.call
-		hasDedup = hasDedup || pa.dedupKey != ""
 	}
 
-	preDedupIDs := make([]string, len(prepared))
-	if hasDedup {
-		pipe := q.client.rdb.Pipeline()
-		gets := make([]*redis.StringCmd, len(prepared))
-		for i, pa := range prepared {
-			if pa.dedupKey != "" {
-				gets[i] = pipe.Get(ctx, pa.dedupKey)
-			}
+	var results []any
+	var errs []error
+	if err := ctx.Err(); err != nil {
+		// 送る前に ctx が終わっていれば、何も送っていないと言い切れる。
+		// go-redis に渡すと、送ったかどうか分からないエラーと区別できない。
+		results = make([]any, len(calls))
+		errs = make([]error, len(calls))
+		for i := range errs {
+			errs[i] = lua.MarkNotRun(err)
 		}
-		_, _ = pipe.Exec(ctx) // redis.Nil (no key) is the usual answer
-		for i, g := range gets {
-			if g != nil {
-				preDedupIDs[i], _ = g.Result()
-			}
-		}
+	} else {
+		results, errs = q.client.scripts.RunBatch(ctx, q.client.rdb.Pipeline, calls)
 	}
-
-	results, callErrs := q.client.scripts.RunBatch(ctx, q.client.rdb.Pipeline, calls)
 	for i, pa := range prepared {
-		if callErrs[i] != nil {
-			errs[i] = fmt.Errorf("mkq: %s: %w", pa.call.Name, callErrs[i])
-			continue
-		}
-		// 事前の GET の値か、この呼び出しの中で同じキーに先に返った ID の
-		// どちらかと同じ ID が返ったら当たり。
-		pre := preDedupIDs[i]
-		if id, ok := batchDedup[pa.dedupKey]; ok && pa.dedupKey != "" {
-			if res, perr := parseAddResult(results[i]); perr == nil && res == id {
-				pre = id
-			}
-		}
-		jobs[i], errs[i] = q.addedJob(pa, entries[i].Payload, results[i], pre)
-		if pa.dedupKey != "" && jobs[i] != nil {
-			if _, ok := batchDedup[pa.dedupKey]; !ok {
-				batchDedup[pa.dedupKey] = jobs[i].ID
-			}
-		}
+		outs[i] = q.finishAdd(pa, entries[i].Payload, results[i], errs[i])
 	}
 }
 
@@ -309,8 +441,10 @@ func (q *Queue[T]) addChunk(ctx context.Context, entries []BulkJob[T], prepared 
 type preparedAdd struct {
 	jobName     string
 	timestampMs int64
-	dedupKey    string
-	call        lua.Call
+	// script is the BullMQ add script the call runs, wrapped in the
+	// matching status script (call.Name).
+	script lua.ScriptName
+	call   lua.Call
 }
 
 // prepareAdd validates opts and encodes the script call for one job,
@@ -353,8 +487,7 @@ func (q *Queue[T]) prepareAdd(payload T, opts []AddOption) (*preparedAdd, error)
 	// deduplicateJob が SET 対象のキーを知らない。空文字なら
 	// EncodeAddArgs が nil として詰めるので非 dedup 用途には影響なし。
 	if cfg.dedupID != "" {
-		pa.dedupKey = q.keys.Dedup(cfg.dedupID)
-		args.DeduplicationKey = pa.dedupKey
+		args.DeduplicationKey = q.keys.Dedup(cfg.dedupID)
 	}
 	argsBytes, err := proto.EncodeAddArgs(args)
 	if err != nil {
@@ -367,37 +500,9 @@ func (q *Queue[T]) prepareAdd(payload T, opts []AddOption) (*preparedAdd, error)
 	}
 
 	scriptName, ks := q.dispatch(delayMs, cfg.priority)
-	pa.call = lua.Call{Name: scriptName, Keys: ks, Args: []any{argsBytes, dataJSON, optsBytes}}
+	pa.script = scriptName
+	pa.call = lua.Call{Name: withStatusScript[scriptName], Keys: ks, Args: []any{argsBytes, dataJSON, optsBytes}}
 	return pa, nil
-}
-
-// addedJob builds the Job an add script returned and counts it.
-// preDedupID is the dedup key's value read before the script ran; the
-// script returns the existing job's id on a hit, which is how a hit is
-// told apart (ErrDuplicateJob, alongside the existing job).
-func (q *Queue[T]) addedJob(pa *preparedAdd, payload T, res any, preDedupID string) (*Job[T], error) {
-	jobID, err := parseAddResult(res)
-	if err != nil {
-		return nil, err
-	}
-	job := &Job[T]{
-		ID:        jobID,
-		Name:      pa.jobName,
-		Data:      payload,
-		Timestamp: time.UnixMilli(pa.timestampMs),
-		queue:     q,
-	}
-	if preDedupID != "" && preDedupID == jobID {
-		// dedup hit — 既存 job をそのまま返しつつ ErrDuplicateJob で
-		// 通知。Job.Data は呼び出し側 payload なので、本当に既存 job
-		// の payload が欲しい場合は Queue.Get(jobID) で再取得する。
-		return job, ErrDuplicateJob
-	}
-	q.client.metrics.CounterAdd(MetricJobsAddedTotal, 1,
-		slog.String(AttrQueue, q.name),
-		slog.String(AttrJobName, pa.jobName),
-	)
-	return job, nil
 }
 
 // dispatch picks the BullMQ Lua entry point and assembles its KEYS list
@@ -565,24 +670,4 @@ func buildJobState(hash map[string]string) *JobState {
 		}
 	}
 	return st
-}
-
-// parseAddResult coerces the polymorphic EVALSHA return into a job id
-// string. BullMQ Lua returns the id as a string by appending `""`.
-// Negative integer returns are reserved for error codes (e.g. -5 for
-// "missing parent key").
-func parseAddResult(res any) (string, error) {
-	switch v := res.(type) {
-	case string:
-		return v, nil
-	case []byte:
-		return string(v), nil
-	case int64:
-		if v < 0 {
-			return "", fmt.Errorf("mkq: lua add returned error code %d", v)
-		}
-		return strconv.FormatInt(v, 10), nil
-	default:
-		return "", fmt.Errorf("mkq: unexpected lua add result %T: %v", res, res)
-	}
 }

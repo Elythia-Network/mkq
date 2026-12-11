@@ -142,12 +142,25 @@ var ErrJobNotInExpectedState = errors.New("mkq: job is not in the expected sourc
 // a second round trip, so callers who need it should follow up with
 // Queue.Get(jobID).
 //
-// Detection is best-effort: a narrow race between the pre-EVAL
-// dedup-key GET and the EVAL itself can let a true duplicate slip
-// through as a non-error response. The returned job ID is always
-// usable regardless (the lua atomically enforces no-duplicate-job
-// regardless of whether mkq surfaces the sentinel).
+// Detection is atomic: mkq reads the dedup key inside the same Lua
+// call that adds the job. ErrDuplicateJob means the dedup key held
+// the returned job id before the call. One exception remains: Add
+// lets go-redis resend the script after the reply was lost, and if
+// the first run added the job and wrote the dedup key, the resent run
+// sees that key and reports this call's own job as a hit
+// (ErrDuplicateJob, and mkq_jobs_added_total is not counted).
+// AddWithStatus does not resend.
 var ErrDuplicateJob = errors.New("mkq: job suppressed by deduplication; existing job returned")
+
+// ErrAddOutcomeUnknown is matched by the error of Queue.AddWithStatus
+// and of each Queue.AddBulkWithStatus entry whose status is
+// AddStatusUnknown: the job may or may not have been added. The
+// request may have reached Redis and the reply was lost, the script
+// failed with an error after it started to run (its earlier writes
+// remain), or Redis or a proxy answered with an error reply that is not
+// known to come before a script runs. The error also matches the
+// underlying transport, context or redis.Error error.
+var ErrAddOutcomeUnknown = errors.New("mkq: add outcome unknown")
 
 // DelayedError, when returned (or wrapped) by a handler, moves the job
 // back to the delayed set for Delay without consuming an attempt. The

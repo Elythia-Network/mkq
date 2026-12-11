@@ -112,6 +112,10 @@ func TestQueue_AddBulkIsOneRoundTrip(t *testing.T) {
 	entries := make([]BulkJob[bulkPayload], 50)
 	for i := range entries {
 		entries[i] = BulkJob[bulkPayload]{Payload: bulkPayload{Inbox: fmt.Sprint(i)}}
+		// 重複除去のキーも、包んだスクリプトの中で読むので往復は増えない。
+		if i%2 == 0 {
+			entries[i].Opts = []AddOption{WithDeduplication(fmt.Sprint("k", i), time.Minute)}
+		}
 	}
 	hook := &roundTripHook{}
 	c.rdb.AddHook(hook)
@@ -208,8 +212,8 @@ func (h *roundTripHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redi
 }
 
 // An entry that repeats a deduplication key used earlier in the same call
-// is a hit: the script returns the job the earlier entry created, and the
-// pre-GET saw no key for either.
+// is a hit: the script returns the job the earlier entry created, which
+// the later entry sees because the entries run in order.
 func TestQueue_AddBulkDuplicateKeyWithinTheCall(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

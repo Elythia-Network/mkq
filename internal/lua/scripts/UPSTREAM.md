@@ -1,6 +1,13 @@
 # Upstream provenance
 
-Lua scripts in this directory are vendored verbatim from BullMQ.
+Lua scripts in this directory are vendored verbatim from BullMQ, except
+those under `mkq/`.
+
+`mkq/` holds mkq's own templates (for example `mkq/addWithStatus.lua`),
+which run a vendored script unchanged as the body of a function and add
+read-only checks around it. They are not from BullMQ, and
+`script/sync-lua.sh` does not touch them: it syncs only `*.lua` and
+`includes/*.lua`.
 
 - Upstream: https://github.com/taskforcesh/bullmq
 - Source path: `src/commands/`
