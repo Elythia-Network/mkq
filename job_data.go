@@ -53,7 +53,9 @@ type JobDataMarshaler interface {
 //
 // mkq does not validate the bytes first; an implementation that skips parts
 // of the value also skips their validation. A returned error fails the
-// reconstruction the same way a json.Unmarshal error does.
+// reconstruction the same way a json.Unmarshal error does: it reaches the
+// caller inside a *JobDecodeError, so errors.Is matches both ErrJobDecode
+// and the returned error.
 type JobDataUnmarshaler interface {
 	UnmarshalJobData(data []byte) error
 }

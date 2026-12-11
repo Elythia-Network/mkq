@@ -65,9 +65,12 @@ type BackoffContext struct {
 	// AttemptsMade is the post-bump attempt count (i.e. "this is
 	// attempt N"), the same value CustomBackoffFunc receives.
 	AttemptsMade int
-	// Err is the error the handler returned, or the synthesised error
-	// for a panic. Pull a retry hint out of a typed error with
-	// errors.As — an HTTP 429's Retry-After, say.
+	// Err is the error the handler returned, the synthesised error
+	// for a panic, or, when the job's data could not be decoded and the
+	// handler did not run, an error matching ErrJobDecode (a handler's
+	// own error can match it too; see JobDecodeError). Pull a retry
+	// hint out of a typed error with errors.As — an HTTP 429's
+	// Retry-After, say.
 	Err error
 	// BackoffType is the job's opts backoff type, "custom" for the
 	// BullMQ settings.backoffStrategy path.

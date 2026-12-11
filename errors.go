@@ -34,6 +34,68 @@ var ErrUnrecoverable = errors.New("mkq: unrecoverable error (skip retry)")
 // retention policy.
 var ErrJobNotFound = errors.New("mkq: job not found")
 
+// ErrJobDecode marks a failure to decode a job's BullMQ `data` field
+// into the payload type T. Every *JobDecodeError matches it through
+// errors.Is, so a caller can tell a job that will never decode (a
+// payload written by another producer, a schema that moved on) from a
+// Redis transport error, a context cancellation or ErrJobNotFound,
+// none of which carry this mark:
+//
+//	job, state, err := queue.Get(ctx, jobID)
+//	switch {
+//	case errors.Is(err, mkq.ErrJobNotFound):
+//	case errors.Is(err, mkq.ErrJobDecode):
+//		// quarantine: retrying the read will not help
+//	case err != nil:
+//		// transient; retry later
+//	}
+//
+// Any error a JobDataUnmarshaler (or a json.Unmarshaler within T)
+// returns carries the mark, even one it wrapped from a transient failure
+// (say, fetching the body from other storage). An unmarshaler that can
+// fail transiently should return its own sentinel, and the caller should
+// check for it before ErrJobDecode.
+var ErrJobDecode = errors.New("mkq: job data decode failed")
+
+// JobDecodeError is the error Queue.Get and Queue.ListJobs return
+// (possibly wrapped) when a job's `data` field cannot be decoded into T,
+// whether by encoding/json or by a JobDataUnmarshaler implementation.
+//
+// When a worker fails to decode the job it fetched, the handler does not
+// run and the attempt fails with this error (wrapped). It is not returned
+// to the caller: it reaches BackoffContext.Err when the attempt is
+// retried, and the tracer's span only when the job fails for good (no
+// attempt left, or no retry delay); the job's failedReason in Redis
+// keeps only its text. An error a handler returns may also wrap a
+// JobDecodeError for another job (one it read with Queue.Get, say);
+// compare JobID with the job being processed to tell them apart.
+//
+// It matches ErrJobDecode via errors.Is, and unwraps to the decoder's
+// own error, so errors.Is / errors.As still reach a
+// *json.SyntaxError, a *json.UnmarshalTypeError or a sentinel returned
+// by UnmarshalJobData.
+type JobDecodeError struct {
+	// JobID is the id of the job whose data failed to decode.
+	JobID string
+	// Err is the error returned by the decoder.
+	Err error
+}
+
+// Error returns "unmarshal data: " followed by the decoder's error,
+// without the job id. Queue.Get returns the error as is; Queue.ListJobs
+// and the worker wrap it with the job id.
+func (e *JobDecodeError) Error() string {
+	// v1.7.0 までと同じ文言にする。Worker ではこの文字列が failedReason として
+	// Redis に残り、BullMQ の UI や監視が読むため (#191)。
+	return fmt.Sprintf("unmarshal data: %v", e.Err)
+}
+
+// Unwrap returns the decoder's error.
+func (e *JobDecodeError) Unwrap() error { return e.Err }
+
+// Is reports whether target is ErrJobDecode.
+func (e *JobDecodeError) Is(target error) bool { return target == ErrJobDecode }
+
 // ErrJobDetached is returned by Job mutation methods when the Job
 // was constructed without a queue back-pointer (e.g. zero-valued
 // for tests). All Job values produced by the mkq API — Queue.Add,
