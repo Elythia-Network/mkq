@@ -2225,7 +2225,10 @@ func buildJob[T any](jobID string, jobMap map[string]string) (*Job[T], error) {
 	var data T
 	if raw, ok := jobMap["data"]; ok && raw != "" {
 		if err := unmarshalJobData(raw, &data); err != nil {
-			return nil, fmt.Errorf("unmarshal data: %w", err)
+			// 呼び出し元 (Get / ListJobs / Worker) がどこで包んでも、
+			// errors.Is(err, ErrJobDecode) で「読み直しても直らない失敗」を
+			// 通信エラーと見分けられるよう、ここで印を付ける (#191)。
+			return nil, &JobDecodeError{JobID: jobID, Err: err}
 		}
 	}
 	tsMs, _ := strconv.ParseInt(jobMap["timestamp"], 10, 64)

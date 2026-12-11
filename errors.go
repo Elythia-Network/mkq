@@ -34,6 +34,68 @@ var ErrUnrecoverable = errors.New("mkq: unrecoverable error (skip retry)")
 // retention policy.
 var ErrJobNotFound = errors.New("mkq: job not found")
 
+// ErrJobDecode marks a failure to decode a job's BullMQ `data` field
+// into the payload type T. Every *JobDecodeError matches it through
+// errors.Is, so a caller can tell a job that will never decode (a
+// payload written by another producer, a schema that moved on) from a
+// Redis transport error, a context cancellation or ErrJobNotFound,
+// none of which carry this mark:
+//
+//	job, state, err := queue.Get(ctx, jobID)
+//	switch {
+//	case errors.Is(err, mkq.ErrJobNotFound):
+//	case errors.Is(err, mkq.ErrJobDecode):
+//		// quarantine: retrying the read will not help
+//	case err != nil:
+//		// transient; retry later
+//	}
+//
+// Any error a JobDataUnmarshaler (or a json.Unmarshaler within T)
+// returns carries the mark, even one it wrapped from a transient failure
+// (say, fetching the body from other storage). An unmarshaler that can
+// fail transiently should return its own sentinel, and the caller should
+// check for it before ErrJobDecode.
+var ErrJobDecode = errors.New("mkq: job data decode failed")
+
+// JobDecodeError is the error Queue.Get and Queue.ListJobs return
+// (possibly wrapped) when a job's `data` field cannot be decoded into T,
+// whether by encoding/json or by a JobDataUnmarshaler implementation.
+//
+// When a worker fails to decode the job it fetched, the handler does not
+// run and the attempt fails with this error (wrapped). It is not returned
+// to the caller: it reaches BackoffContext.Err when the attempt is
+// retried, and the tracer's span only when the job fails for good (no
+// attempt left, or no retry delay); the job's failedReason in Redis
+// keeps only its text. An error a handler returns may also wrap a
+// JobDecodeError for another job (one it read with Queue.Get, say);
+// compare JobID with the job being processed to tell them apart.
+//
+// It matches ErrJobDecode via errors.Is, and unwraps to the decoder's
+// own error, so errors.Is / errors.As still reach a
+// *json.SyntaxError, a *json.UnmarshalTypeError or a sentinel returned
+// by UnmarshalJobData.
+type JobDecodeError struct {
+	// JobID is the id of the job whose data failed to decode.
+	JobID string
+	// Err is the error returned by the decoder.
+	Err error
+}
+
+// Error returns "unmarshal data: " followed by the decoder's error,
+// without the job id. Queue.Get returns the error as is; Queue.ListJobs
+// and the worker wrap it with the job id.
+func (e *JobDecodeError) Error() string {
+	// v1.7.0 までと同じ文言にする。Worker ではこの文字列が failedReason として
+	// Redis に残り、BullMQ の UI や監視が読むため (#191)。
+	return fmt.Sprintf("unmarshal data: %v", e.Err)
+}
+
+// Unwrap returns the decoder's error.
+func (e *JobDecodeError) Unwrap() error { return e.Err }
+
+// Is reports whether target is ErrJobDecode.
+func (e *JobDecodeError) Is(target error) bool { return target == ErrJobDecode }
+
 // ErrJobDetached is returned by Job mutation methods when the Job
 // was constructed without a queue back-pointer (e.g. zero-valued
 // for tests). All Job values produced by the mkq API — Queue.Add,
@@ -80,12 +142,25 @@ var ErrJobNotInExpectedState = errors.New("mkq: job is not in the expected sourc
 // a second round trip, so callers who need it should follow up with
 // Queue.Get(jobID).
 //
-// Detection is best-effort: a narrow race between the pre-EVAL
-// dedup-key GET and the EVAL itself can let a true duplicate slip
-// through as a non-error response. The returned job ID is always
-// usable regardless (the lua atomically enforces no-duplicate-job
-// regardless of whether mkq surfaces the sentinel).
+// Detection is atomic: mkq reads the dedup key inside the same Lua
+// call that adds the job. ErrDuplicateJob means the dedup key held
+// the returned job id before the call. One exception remains: Add
+// lets go-redis resend the script after the reply was lost, and if
+// the first run added the job and wrote the dedup key, the resent run
+// sees that key and reports this call's own job as a hit
+// (ErrDuplicateJob, and mkq_jobs_added_total is not counted).
+// AddWithStatus does not resend.
 var ErrDuplicateJob = errors.New("mkq: job suppressed by deduplication; existing job returned")
+
+// ErrAddOutcomeUnknown is matched by the error of Queue.AddWithStatus
+// and of each Queue.AddBulkWithStatus entry whose status is
+// AddStatusUnknown: the job may or may not have been added. The
+// request may have reached Redis and the reply was lost, the script
+// failed with an error after it started to run (its earlier writes
+// remain), or Redis or a proxy answered with an error reply that is not
+// known to come before a script runs. The error also matches the
+// underlying transport, context or redis.Error error.
+var ErrAddOutcomeUnknown = errors.New("mkq: add outcome unknown")
 
 // DelayedError, when returned (or wrapped) by a handler, moves the job
 // back to the delayed set for Delay without consuming an attempt. The

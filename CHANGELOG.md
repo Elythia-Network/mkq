@@ -8,6 +8,38 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `ErrJobDecode` and `JobDecodeError`, which mark a failure to decode a
+  job's `data` field into the payload type, whether by `encoding/json`
+  or by a `JobDataUnmarshaler`. `Queue.Get` and `Queue.ListJobs` return
+  it (wrapped where they add context). In a worker, the attempt fails
+  with it: it reaches `BackoffContext.Err` when the attempt is retried,
+  and the tracer's span when the job fails for good.
+  `errors.Is(err, mkq.ErrJobDecode)` tells a job that will never decode
+  from a Redis error, a cancelled context or `ErrJobNotFound`, which do
+  not carry the mark. `JobDecodeError` carries the job id and unwraps
+  to the decoder's error, so `errors.Is` / `errors.As` still reach a
+  `*json.UnmarshalTypeError` or a sentinel the unmarshaler returned.
+  How each path reacts to the failure, and the error text (including
+  the `failedReason` the worker stores), are unchanged (#191).
+- `Queue.AddWithStatus` and `Queue.AddBulkWithStatus`, which report
+  what an add did with each job as an `AddStatus`: `AddStatusCreated`,
+  `AddStatusExisting` (a `WithJobID` id that already exists, where
+  BullMQ adds nothing and `Add` returns the id without an error, as for
+  a new job), `AddStatusDeduplicated`, `AddStatusFailed` (the job was
+  not added: the request was never sent, Redis refused to run the
+  script with a reply known to come before a script runs, such as
+  `NOSCRIPT`, `NOPERM` or `LOADING`, or the script returned a BullMQ
+  error code) and `AddStatusUnknown` (the job may have been added: the
+  reply was lost after the request may have reached Redis, the script
+  failed with an error after it started to run, which Redis does not
+  undo, or any other error reply came back, including `READONLY` from a
+  replica and errors from a proxy; the error matches the new
+  `ErrAddOutcomeUnknown`). For
+  existing and deduplicated jobs, `Job.Data` is the caller's payload,
+  not the stored one. `AddWithStatus` does not let go-redis resend the
+  script once it may have reached Redis. `AddBulkWithStatus` returns a
+  `BulkAddResult` per entry (#189).
+- The `mkq.queue.add` span carries `mkq.add.status` (#189).
 - `Queue.GetJobStatus` and `Queue.GetJobStatuses`, which report which
   list or set of the queue a job ID is in now, as a `JobStatus` (#190).
   With the job HASH present, the values match BullMQ's `Job.getState`
@@ -25,6 +57,20 @@ project adheres to [Semantic Versioning](https://semver.org/).
   IDs, and does not let go-redis resend a pipeline that may have run. The
   result is what Redis held at that moment, and `GetJobStatuses` is not
   one snapshot of the whole queue.
+
+### Changed
+
+- `Add`, `AddBulk` and the status APIs tell what BullMQ's add script did
+  in the same Lua call: an mkq script wraps the vendored script
+  unchanged and reads the job key and the deduplication key before it
+  runs. Redis receives the same writes as before. The `GET` of the
+  deduplication key that `Add` and `AddBulk` sent before the script is
+  gone, so detecting a deduplication hit (`ErrDuplicateJob`) is no
+  longer racy against other producers. One case remains: when go-redis
+  resends `Add`'s script after the reply was lost, and the first run
+  added the job and wrote the deduplication key, the resent run reports
+  the call's own job as a hit (`ErrDuplicateJob`, not counted in
+  `mkq_jobs_added_total`); `AddWithStatus` does not resend (#189).
 
 ## [1.7.0] - 2026-12-09
 

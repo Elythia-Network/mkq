@@ -67,6 +67,9 @@ directory alone:
 - `mkq/getJobStatus-9.lua` (`Queue.GetJobStatus`; BullMQ's
   `getStateV2-8.lua` lookup when the job HASH exists, and a
   `dangling` / `missing` answer when it does not)
+- `mkq/addWithStatus.lua` (`Queue.AddWithStatus` and the other adds; a
+  template that runs a vendored add script unchanged as the body of a
+  function and adds read-only checks around it)
 
 `includes/` — every script transitively reachable from the entry points
 above via `--- @include "..."` directives.

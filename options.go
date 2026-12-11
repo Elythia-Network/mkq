@@ -145,10 +145,11 @@ func WithKeepFailedAge(age time.Duration) AddOption {
 // nearest millisecond explicitly.
 //
 // Wire compatibility: this is BullMQ's `JobsOptions.deduplication`,
-// stored at `{prefix}:{queue}:de:<id>` with PX ttl. mkq's
-// implementation pre-GETs the dedup key before the EVAL to surface
-// ErrDuplicateJob; the detection is best-effort under concurrent
-// writers.
+// stored at `{prefix}:{queue}:de:<id>` with PX ttl. mkq reads the
+// dedup key inside the same Lua call that runs BullMQ's add script to
+// surface ErrDuplicateJob (AddStatusDeduplicated with AddWithStatus),
+// so the detection holds under concurrent writers. The one exception
+// is Add's own script resent by go-redis (see ErrDuplicateJob).
 func WithDeduplication(id string, ttl time.Duration) AddOption {
 	return func(c *addConfig) {
 		c.dedupID = id
