@@ -57,9 +57,10 @@ var ErrJobNotFound = errors.New("mkq: job not found")
 // check for it before ErrJobDecode.
 var ErrJobDecode = errors.New("mkq: job data decode failed")
 
-// JobDecodeError is the error Queue.Get and Queue.ListJobs return
-// (possibly wrapped) when a job's `data` field cannot be decoded into T,
-// whether by encoding/json or by a JobDataUnmarshaler implementation.
+// JobDecodeError is the error Queue.Get returns, and Queue.ListJobs
+// sets (wrapped) as ListedJob.Err, when a job's `data` field cannot be
+// decoded into T, whether by encoding/json or by a JobDataUnmarshaler
+// implementation.
 //
 // When a worker fails to decode the job it fetched, the handler does not
 // run and the attempt fails with this error (wrapped). It is not returned
@@ -83,7 +84,7 @@ type JobDecodeError struct {
 
 // Error returns "unmarshal data: " followed by the decoder's error,
 // without the job id. Queue.Get returns the error as is; Queue.ListJobs
-// and the worker wrap it with the job id.
+// (in ListedJob.Err) and the worker wrap it with the job id.
 func (e *JobDecodeError) Error() string {
 	// v1.7.0 までと同じ文言にする。Worker ではこの文字列が failedReason として
 	// Redis に残り、BullMQ の UI や監視が読むため (#191)。

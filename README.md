@@ -183,7 +183,15 @@ the same queues):
 ```go
 counts, _   := queue.Counts(ctx) // {Wait, Active, Completed, Failed, Delayed, ...}
 listed, _   := queue.ListJobs(ctx, mkq.JobBucketWait, 0, 99, true) // ascending=true
-job, st, _  := queue.Get(ctx, listed[0].Job.ID)
+var jobID string
+for _, lj := range listed {
+	if lj.Err != nil { // matches mkq.ErrJobDecode: data did not decode, lj.Job.Data is the zero value
+		continue
+	}
+	jobID = lj.Job.ID // lj.Job.Data is the decoded payload
+	break
+}
+job, st, _  := queue.Get(ctx, jobID)
 _ = st // post-finalisation snapshot (returnvalue, processedOn, etc.)
 ```
 

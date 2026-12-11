@@ -10,17 +10,37 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 - `ErrJobDecode` and `JobDecodeError`, which mark a failure to decode a
   job's `data` field into the payload type, whether by `encoding/json`
-  or by a `JobDataUnmarshaler`. `Queue.Get` and `Queue.ListJobs` return
-  it (wrapped where they add context). In a worker, the attempt fails
-  with it: it reaches `BackoffContext.Err` when the attempt is retried,
-  and the tracer's span when the job fails for good.
+  or by a `JobDataUnmarshaler`. `Queue.Get` returns it, and
+  `Queue.ListJobs` sets it (wrapped) in `ListedJob.Err`. In a worker,
+  the attempt fails with it: it reaches `BackoffContext.Err` when the
+  attempt is retried, and the tracer's span when the job fails for good.
   `errors.Is(err, mkq.ErrJobDecode)` tells a job that will never decode
   from a Redis error, a cancelled context or `ErrJobNotFound`, which do
   not carry the mark. `JobDecodeError` carries the job id and unwraps
   to the decoder's error, so `errors.Is` / `errors.As` still reach a
   `*json.UnmarshalTypeError` or a sentinel the unmarshaler returned.
-  How each path reacts to the failure, and the error text (including
-  the `failedReason` the worker stores), are unchanged (#191).
+  How `Queue.Get` and the worker react to the failure, and the error
+  text (including the `failedReason` the worker stores), are unchanged
+  (#191); for `Queue.ListJobs`, see Changed below.
+- `ListedJob.Err`, set on a job of `Queue.ListJobs` whose `data` could
+  not be decoded (#193).
+
+### Changed
+
+- `Queue.ListJobs` no longer fails as a whole when the `data` field of a
+  listed job cannot be decoded into the payload type. That job is now
+  listed in its place with the new field `ListedJob.Err` set (matching
+  `ErrJobDecode`, and unwrapping to a `*JobDecodeError` and the
+  decoder's own error), `Job.Data` left at the zero value, and every
+  other field (`Job.ID`, `Job.Name`, the attempt counters, `State`)
+  filled; the other jobs are listed as usual, in order. Up to v1.7.0 a
+  single such job made the call return no jobs and an error. A caller
+  that relied on that error must now check `ListedJob.Err`, or it will
+  take the zero `Job.Data` of a broken job for a real payload. A
+  positional `ListedJob{...}` literal no longer compiles. The error
+  `ListJobs` returns is now reserved for failures of the call itself
+  (Redis errors, a cancelled context). `Queue.Get` and the worker react
+  to a decode failure as before (#193).
 
 ## [1.7.0] - 2026-12-09
 
