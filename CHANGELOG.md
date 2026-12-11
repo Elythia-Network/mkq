@@ -21,6 +21,17 @@ project adheres to [Semantic Versioning](https://semver.org/).
   `*json.UnmarshalTypeError` or a sentinel the unmarshaler returned.
   How each path reacts to the failure, and the error text (including
   the `failedReason` the worker stores), are unchanged (#191).
+- `WithUnrecoverableDecodeErrors`, a Worker option that fails a job at
+  once, as `ErrUnrecoverable` does, when its `data` field cannot be
+  decoded, instead of retrying it under `WithAttempts`. The backoff hooks
+  are not consulted and the `failedReason` text is unchanged. Only the
+  decode failure of the job being processed counts: an error the handler
+  returns is retried as usual even when it matches `ErrJobDecode`.
+  Without the option (the default) a decode failure is still an ordinary
+  failed attempt, so a payload only a newer worker understands can be
+  retried after a rolling upgrade. A `DelayedError` from a
+  `JobDataUnmarshaler` still delays the job, and a panic while decoding
+  is retried as before (#194).
 
 ## [1.7.0] - 2026-12-09
 

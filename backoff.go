@@ -68,7 +68,9 @@ type BackoffContext struct {
 	// Err is the error the handler returned, the synthesised error
 	// for a panic, or, when the job's data could not be decoded and the
 	// handler did not run, an error matching ErrJobDecode (a handler's
-	// own error can match it too; see JobDecodeError). Pull a retry
+	// own error can match it too; see JobDecodeError). The decode case
+	// never reaches here on a Worker given WithUnrecoverableDecodeErrors,
+	// which fails the job without a retry delay. Pull a retry
 	// hint out of a typed error with errors.As — an HTTP 429's
 	// Retry-After, say.
 	Err error

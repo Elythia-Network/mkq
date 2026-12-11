@@ -55,7 +55,9 @@ type JobDataMarshaler interface {
 // of the value also skips their validation. A returned error fails the
 // reconstruction the same way a json.Unmarshal error does: it reaches the
 // caller inside a *JobDecodeError, so errors.Is matches both ErrJobDecode
-// and the returned error.
+// and the returned error. In a worker, a returned error that wraps a
+// DelayedError or ErrUnrecoverable is honoured as if the handler had
+// returned it: the job is put back in delayed, or failed without a retry.
 type JobDataUnmarshaler interface {
 	UnmarshalJobData(data []byte) error
 }

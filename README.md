@@ -329,7 +329,9 @@ the asynq → mkq migration walkthrough.
   WithRateLimit, WithWorkerName, WithBackoffStrategy /
   WithBackoffStrategyFunc, WithRetryDelayOverride, WithJobMetrics,
   WithSharedWaiter (the Workers of one queue share one wait on its
-  marker, so N single-slot Workers hold one connection, not N).
+  marker, so N single-slot Workers hold one connection, not N),
+  WithUnrecoverableDecodeErrors (a job whose data does not decode fails
+  at once instead of being retried).
 - **Recurring schedules**: every-mode and cron-pattern mode, with
   WithScheduleLimit / StartDate / EndDate / Timezone / Immediately, and
   per-iteration retention via WithScheduleKeepCompleted /
